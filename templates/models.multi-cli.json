@@ -19,9 +19,9 @@
     "reviewer": {
       "primary": {
         "provider": "codex",
-        "model": "gpt-5.4",
+        "model": "gpt-6.2-astra",
         "options": {
-          "reasoningEffort": "high"
+          "reasoningEffort": "xhigh"
         }
       },
       "profiles": {
@@ -29,7 +29,7 @@
           "description": "High-risk core modules (auth, security, payments, concurrency, state machines)",
           "primary": {
             "provider": "codex",
-            "model": "gpt-5.4",
+            "model": "gpt-6.2-astra",
             "options": {
               "reasoningEffort": "xhigh"
             }
@@ -37,9 +37,9 @@
           "fallbacks": [
             {
               "provider": "claude",
-              "model": "claude-opus-4-6",
+              "model": "claude-opus-5-5",
               "options": {
-                "effort": "high"
+                "effort": "xhigh"
               },
               "fallbackReason": "Cross-vendor Anthropic fallback for critical reviews"
             }
@@ -49,21 +49,21 @@
       "fallbacks": [
         {
           "provider": "claude",
-          "model": "claude-sonnet-4-6",
+          "model": "claude-opus-5-5",
           "options": {
-            "effort": "high"
+            "effort": "xhigh"
           },
           "fallbackReason": "Cross-vendor Anthropic fallback when Codex CLI is unavailable or in cooldown"
         },
         {
           "provider": "antigravity",
-          "model": "gemini-2.5-pro",
+          "model": "gemini-4-neon-high",
           "options": {},
-          "fallbackReason": "Google fallback via Antigravity CLI"
+          "fallbackReason": "Google fallback via Antigravity CLI (effort is encoded in the model id; see `agy models`)"
         },
         {
           "provider": "gemini",
-          "model": "gemini-2.5-pro",
+          "model": "gemini-4-neon",
           "options": {},
           "fallbackReason": "Google fallback via Gemini CLI"
         }
@@ -72,20 +72,22 @@
     "implementer": {
       "primary": {
         "provider": "claude",
-        "model": "claude-sonnet-4-6",
-        "options": {}
+        "model": "claude-opus-5-5",
+        "options": {
+          "effort": "xhigh"
+        }
       },
       "fallbacks": [
         {
           "provider": "codex",
-          "model": "gpt-5.4",
+          "model": "gpt-6.2-astra",
           "options": {
-            "reasoningEffort": "medium"
+            "reasoningEffort": "xhigh"
           }
         },
         {
           "provider": "antigravity",
-          "model": "gemini-2.5-pro",
+          "model": "gemini-4-neon-high",
           "options": {}
         }
       ]
@@ -94,19 +96,21 @@
   "tierDefaults": {
     "deep-reasoning": {
       "provider": "codex",
-      "model": "gpt-5.4",
+      "model": "gpt-6.2-astra",
       "options": {
-        "reasoningEffort": "high"
+        "reasoningEffort": "xhigh"
       }
     },
     "balanced": {
       "provider": "claude",
-      "model": "claude-sonnet-4-6",
-      "options": {}
+      "model": "claude-opus-5-5",
+      "options": {
+        "effort": "xhigh"
+      }
     },
     "fast": {
-      "provider": "gemini",
-      "model": "gemini-2.5-flash",
+      "provider": "antigravity",
+      "model": "gemini-4-neon-high",
       "options": {}
     }
   },

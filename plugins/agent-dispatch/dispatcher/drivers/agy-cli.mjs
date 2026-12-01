@@ -5,6 +5,8 @@
  *   - Native executable (shell: false).
  *   - Mode mapping: read-only -> --mode plan, shared-write/isolated-worktree -> --mode accept-edits.
  *     (Never combines --mode plan with --disable-slash-commands.)
+ *   - Plan-mode prompts are prefixed with AGY_READ_ONLY_NOTICE (shell is denied; use file tools).
+ *   - Final answer text is result.response (final_output.text); an empty response fails the attempt.
  *   - Large prompts (>14000 chars) reference promptFilePath when provided.
  *   - Resume passes --conversation <sessionId>.
  *   - Parses init/step_update/result stream-json events, detecting ask_question / ask_permission
@@ -58,12 +60,23 @@ function resolveTimeoutSec(target, wallTimeoutMs) {
   return Math.max(30, Math.ceil(Number(rawSec) || 600));
 }
 
-function resolveEffectivePrompt(promptText, promptFilePath) {
+// In `--mode plan` print sessions nobody can approve tool permissions, so `run_command` is always
+// denied, and plan mode exposes read_file but no directory-listing or search tool (verified with
+// agy 1.5.20). Models that reach for the shell otherwise give up with an empty answer, so tell them
+// up front what works and to answer in text either way.
+export const AGY_READ_ONLY_NOTICE =
+  "[Read-only session: you can read files with read_file, but shell commands (run_command) are " +
+  "denied and cannot be approved, so you cannot list directories, search, or run programs. " +
+  "Work from file paths you can read directly. Always end with a final text answer; if something " +
+  "cannot be determined this way, say so explicitly instead of replying with nothing.]";
+
+function resolveEffectivePrompt(promptText, promptFilePath, mode) {
   const text = String(promptText ?? "");
-  if (text.length > LARGE_PROMPT_THRESHOLD && promptFilePath) {
-    return `Read and execute the complete instructions in UTF-8 file: ${promptFilePath}\nReturn ONLY the final structured JSON matching the required schema.`;
-  }
-  return text;
+  const body =
+    text.length > LARGE_PROMPT_THRESHOLD && promptFilePath
+      ? `Read and execute the complete instructions in UTF-8 file: ${promptFilePath}\nReturn ONLY the final structured JSON matching the required schema.`
+      : text;
+  return mode === "plan" ? `${AGY_READ_ONLY_NOTICE}\n\n${body}` : body;
 }
 
 function probe(env = process.env) {
@@ -103,7 +116,7 @@ function buildCommand({
   const effort = resolveEffort(target);
   const modelHasEffortSuffix = hasEffortSuffix(target?.model);
   const timeoutSec = resolveTimeoutSec(target, wallTimeoutMs);
-  const effectivePrompt = resolveEffectivePrompt(promptText, promptFilePath);
+  const effectivePrompt = resolveEffectivePrompt(promptText, promptFilePath, mode);
 
   const args = [
     ...(mode ? ["--mode", mode] : []),
@@ -149,7 +162,7 @@ function buildResumeCommand({
   const effort = resolveEffort(target);
   const modelHasEffortSuffix = hasEffortSuffix(target?.model);
   const timeoutSec = resolveTimeoutSec(target, wallTimeoutMs);
-  const effectivePrompt = resolveEffectivePrompt(followUpPrompt, promptFilePath);
+  const effectivePrompt = resolveEffectivePrompt(followUpPrompt, promptFilePath, mode);
 
   const args = [
     ...(mode ? ["--mode", mode] : []),

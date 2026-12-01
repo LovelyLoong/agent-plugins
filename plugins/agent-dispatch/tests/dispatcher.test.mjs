@@ -49,8 +49,10 @@ import {
   extractJsonFromText,
   formatErrorPayload,
   resolveDispatchStoreDir,
+  resolveFinalAnswerText,
   unwrapWindowsNpmCmd,
 } from "../dispatcher/driver-interface.mjs";
+import { AGY_READ_ONLY_NOTICE } from "../dispatcher/drivers/agy-cli.mjs";
 import {
   AgyCliDriver,
   ClaudeCliDriver,
@@ -3429,6 +3431,140 @@ test("16. agent-dispatch-mcp Stdio JSON-RPC 2.0 server: tools/list (7 tools), di
         child.kill();
       } catch {}
     }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  }
+});
+
+test("17. Free-form answers resolve to the plain final text (never the raw event stream), empty answers fail over, read-only agy prompts steer away from the shell, and current model-rejection messages classify as model_unavailable", async () => {
+  const runLines = (driver, lines) => {
+    const state = {};
+    const events = lines.flatMap((o) => driver.parseStreamLine(JSON.stringify(o), state));
+    return {
+      events,
+      streamState: state,
+      lastFinalOutput: events.filter((e) => e.kind === "final_output").at(-1) || null,
+      rawStdout: lines.map((o) => JSON.stringify(o)).join("\n"),
+      extractFinalOutput: (opts) => driver.extractFinalOutput(opts),
+    };
+  };
+
+  // Claude stream-json: the answer is the `result` event's `result` string, not the NDJSON stream.
+  const claudeRun = runLines(ClaudeCliDriver, [
+    { type: "system", subtype: "hook_started", hook_id: "h1", hook_name: "SessionStart:startup" },
+    { type: "system", subtype: "init", session_id: "s-claude-1", tools: ["Read"] },
+    { type: "assistant", message: { content: [{ type: "text", text: "Let me look at Weekly/." }] } },
+    { type: "result", subtype: "success", is_error: false, result: "Weekly/ contains W1_tasks.md.", usage: { output_tokens: 9 } },
+  ]);
+  assert.equal(resolveFinalAnswerText(claudeRun), "Weekly/ contains W1_tasks.md.");
+
+  // Antigravity stream-json: the answer is result.response.
+  const agyRun = runLines(AgyCliDriver, [
+    { event: "init", conversation_id: "conv-1", init: { model: "gemini-4-neon-high" } },
+    { event: "step_update", step_update: { step_index: 1, state: "DONE", step_type: "agent_response" } },
+    { event: "result", result: { conversation_id: "conv-1", status: "SUCCESS", response: "One file: W1_tasks.md" } },
+  ]);
+  assert.equal(resolveFinalAnswerText(agyRun), "One file: W1_tasks.md");
+
+  // An agy turn that ends with an empty response (denied shell call) yields no answer at all.
+  const agyEmptyRun = runLines(AgyCliDriver, [
+    { event: "init", conversation_id: "conv-2" },
+    {
+      event: "step_update",
+      step_update: { step_index: 2, state: "ERROR", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command" } },
+    },
+    { event: "result", result: { conversation_id: "conv-2", status: "SUCCESS", response: "", denied_actions: [{ action: "command" }] } },
+  ]);
+  assert.equal(resolveFinalAnswerText(agyEmptyRun), "", "Raw stdout must never be returned as the answer");
+
+  // Structured-only final output is pretty-printed; a non-empty output file wins over stream text.
+  assert.equal(
+    resolveFinalAnswerText({ events: [{ kind: "final_output", text: "", structuredOutput: { verdict: "PASS" } }] }),
+    JSON.stringify({ verdict: "PASS" }, null, 2)
+  );
+  const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "awf-final-"));
+  try {
+    const outFile = path.join(tmpOut, "output-1.txt");
+    fs.writeFileSync(outFile, "\uFEFFAnswer from -o file\n", "utf8");
+    assert.equal(resolveFinalAnswerText({ ...claudeRun, outputFilePath: outFile }), "Answer from -o file");
+    fs.writeFileSync(outFile, "  \n", "utf8");
+    assert.equal(resolveFinalAnswerText({ ...claudeRun, outputFilePath: outFile }), "Weekly/ contains W1_tasks.md.");
+  } finally {
+    fs.rmSync(tmpOut, { recursive: true, force: true });
+  }
+
+  // Read-only (plan mode) agy prompts carry the file-tools notice; write modes do not.
+  const roCmd = AgyCliDriver.buildCommand({
+    target: { provider: "antigravity", model: "gemini-4-neon-high" },
+    dispatchAction: { isolation: { mode: "read-only" } },
+    promptText: "List Weekly/.",
+    env: {},
+  });
+  const roPrompt = roCmd.args[roCmd.args.indexOf("--print") + 1];
+  assert.ok(roPrompt.startsWith(AGY_READ_ONLY_NOTICE) && roPrompt.endsWith("List Weekly/."));
+  assert.equal(roCmd.args.includes("--effort"), false, "effort-suffixed agy model ids must not get --effort");
+  const rwCmd = AgyCliDriver.buildCommand({
+    target: { provider: "antigravity", model: "gemini-4-neon-high" },
+    dispatchAction: { isolation: { mode: "shared-write" } },
+    promptText: "Fix it.",
+    env: {},
+  });
+  assert.equal(rwCmd.args[rwCmd.args.indexOf("--print") + 1], "Fix it.");
+
+  // Model rejections reported by current CLIs are model_unavailable (cooldown + fallback), not fatal.
+  assert.equal(
+    classifyErrorText("turn.failed; The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.").errorClass,
+    ERROR_CLASSES.MODEL_UNAVAILABLE
+  );
+  assert.equal(
+    classifyErrorText(
+      'status=ERROR; error; invalid model selection (--model "gemini-2.5-pro" --effort ""): model gemini-2.5-pro is not recognized as a known model or custom model in settings'
+    ).errorClass,
+    ERROR_CLASSES.MODEL_UNAVAILABLE
+  );
+
+  // E2E: a clean exit with an empty answer is a failed attempt and the next target answers.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awf-empty-"));
+  const dispatchDir = path.join(tmp, "dispatches");
+  const env = { ...process.env, AGENT_WF_HOME: path.join(tmp, "home") };
+  try {
+    const repo = setupDispatchRepo(path.join(tmp, "repo"), {
+      routingRoles: {
+        reviewer: {
+          primary: { provider: "mock-a", model: "m-empty", options: { mockScenario: "empty_answer" } },
+          fallbacks: [{ provider: "mock-b", model: "m-ok", options: { mockScenario: "pass" } }],
+        },
+      },
+    });
+    const res = await runStandaloneAsk(repo, {
+      prompt: "Which files are in src/?",
+      allowTestDrivers: true,
+      dispatchBaseDir: dispatchDir,
+      env,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.target.provider, "mock-b");
+    assert.equal(res.attempts.length, 2);
+    assert.equal(res.attempts[0].ok, false);
+    assert.equal(res.attempts[0].stopReason, "empty_output");
+    assert.equal(res.attempts[0].errorClass, ERROR_CLASSES.EMPTY_OUTPUT);
+    assert.ok(res.outputText.trim().length > 0);
+
+    const emptyOnlyRepo = setupDispatchRepo(path.join(tmp, "repo-empty-only"), {
+      routingRoles: {
+        reviewer: { primary: { provider: "mock-a", model: "m-empty-only", options: { mockScenario: "empty_answer" } } },
+      },
+    });
+    const onlyEmpty = await runStandaloneAsk(emptyOnlyRepo, {
+      prompt: "Which files are in src/?",
+      allowTestDrivers: true,
+      dispatchBaseDir: dispatchDir,
+      env,
+    });
+    assert.equal(onlyEmpty.ok, false, JSON.stringify(onlyEmpty));
+    assert.equal(onlyEmpty.errorCode, "ALL_TARGETS_EXHAUSTED");
+    assert.equal(onlyEmpty.attempts.at(-1).errorClass, ERROR_CLASSES.EMPTY_OUTPUT);
+    assert.equal(onlyEmpty.guardReceipt, undefined, "An empty answer must never stamp a review receipt");
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 });

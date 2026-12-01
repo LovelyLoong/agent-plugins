@@ -18,6 +18,7 @@
  *   - malformed_then_self_heal_on_resume
  *   - read_only_tamper
  *   - crash_no_output
+ *   - empty_answer
  *   - slow_cancel
  *   - fail_verdict
  *   - agent_handoff
@@ -341,6 +342,14 @@ async function main() {
   if (scenario === "crash_no_output") {
     emit({ kind: "session", sessionId });
     process.exit(1);
+  }
+
+  if (scenario === "empty_answer") {
+    // Clean exit whose final answer is empty (e.g. the model gave up after a denied tool call).
+    emit({ kind: "session", sessionId });
+    emit({ kind: "progress", phase: "tool", summary: "run_command denied", toolName: "run_command", toolError: true });
+    emit({ kind: "final_output", text: "", structuredOutput: null });
+    process.exit(0);
   }
 
   if (scenario === "slow_cancel") {

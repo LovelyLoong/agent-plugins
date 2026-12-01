@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { runInstaller } from "./install.mjs";
 
 const FAKE_CLIS = {
@@ -67,8 +68,29 @@ test("1. Default install (--mode tools) registers MCPs & skills across 3 hosts, 
     assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "cross-model-dispatch", "SKILL.md")), true);
     assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "unity-pool", "SKILL.md")), true);
 
-    // Verify models.json created & cross-review initialized disabled
+    // Verify models.json created with current default model ids & cross-review initialized disabled
     assert.equal(fs.existsSync(path.join(cfg, "models.json")), true);
+    const models = JSON.parse(fs.readFileSync(path.join(cfg, "models.json"), "utf8"));
+    assert.deepEqual(models.roles.reviewer.primary, {
+      provider: "codex",
+      model: "gpt-6.2-astra",
+      options: { reasoningEffort: "xhigh" },
+    });
+    assert.deepEqual(models.roles.reviewer.fallbacks, [
+      { provider: "claude", model: "claude-opus-5-5", options: { effort: "xhigh" } },
+      { provider: "antigravity", model: "gemini-4-neon-high", options: {} },
+    ]);
+    assert.deepEqual(models.roles.implementer.primary, {
+      provider: "claude",
+      model: "claude-opus-5-5",
+      options: { effort: "xhigh" },
+    });
+    assert.equal(models.tierDefaults.fast.model, "gemini-4-neon-high");
+    const allModelIds = JSON.stringify(models);
+    assert.doesNotMatch(allModelIds, /gpt-5\.4|claude-sonnet-4-6|gemini-2\.5-pro/, "Stale default model ids must not be generated");
+    const templatePath = fileURLToPath(new URL("../templates/models.multi-cli.json", import.meta.url));
+    const template = JSON.parse(fs.readFileSync(templatePath, "utf8"));
+    assert.doesNotMatch(JSON.stringify(template), /gpt-5\.4|claude-sonnet-4-6|claude-opus-4-6|gemini-2\.5/, "Template must not ship stale model ids");
     const pol = JSON.parse(fs.readFileSync(path.join(cfg, "workflows", "cross-review.json"), "utf8"));
     assert.equal(pol.enabled, false);
     assert.equal(pol.enforcement, "off");

@@ -28,6 +28,11 @@ export const ERROR_CLASSES = Object.freeze({
   MODEL_UNAVAILABLE: "model_unavailable",
   TRANSIENT: "transient",
   FATAL: "fatal",
+  // Dispatcher-side attempt outcomes (never emitted by drivers, never trigger cooldowns).
+  DRIVER_NOT_FOUND: "driver_not_found",
+  WALL_TIMEOUT: "wall_timeout",
+  EXEC_FAILED: "exec_failed",
+  EMPTY_OUTPUT: "empty_output",
 });
 
 export const FALLBACK_ERROR_CLASSES = new Set([
@@ -429,6 +434,10 @@ export function classifyErrorText(text) {
 
   if (
     /model[_ -]*not[_ -]*found|unsupported[_ -]*model|unknown[_ -]*model|model[_ -]*unavailable|model[\s]+['"`]?[^\s'"`]+['"`]?[\s]+(?:not found|does not exist|is not supported|unavailable)/i.test(
+      message
+    ) ||
+    // e.g. "The 'gpt-x' model is not supported when using ... account" / "invalid model selection: model x is not recognized"
+    /['"`][^\s'"`]+['"`][\s]+model[\s]+is[\s]+not[\s]+supported|invalid[_ -]*model[_ -]*selection|is not recognized as a known model/i.test(
       message
     )
   ) {
@@ -972,6 +981,69 @@ export function findLastFinalOutputEvent(opts = {}) {
     }
   }
   return null;
+}
+
+/**
+ * Resolves the plain-text final answer of a free-form call (standalone ask / dispatch_call).
+ *
+ * Contract: every driver reports its final answer as the `text` of the last normalized
+ * `final_output` event (plus `structuredOutput` when the CLI returned schema-constrained JSON);
+ * `extractFinalOutput()` only ever returns a parsed structured report object.
+ *
+ * Precedence:
+ *   1. The driver's output file (CLIs that write the last message to `-o <file>`).
+ *   2. `final_output.text`.
+ *   3. `final_output.structuredOutput`, pretty-printed as JSON.
+ *   4. The driver's `extractFinalOutput()` structured report, pretty-printed as JSON.
+ *
+ * Raw stdout is deliberately never used: it is the provider's event stream, not the answer.
+ * Returns "" when the provider produced no answer, so callers can fail the attempt.
+ */
+export function resolveFinalAnswerText({
+  outputFilePath = null,
+  events = [],
+  lastFinalOutput = null,
+  streamState = null,
+  rawStdout = "",
+  rawStderr = "",
+  extractFinalOutput = null,
+} = {}) {
+  if (outputFilePath && fs.existsSync(outputFilePath)) {
+    try {
+      const fromFile = fs.readFileSync(outputFilePath, "utf8").replace(/^﻿/, "").trim();
+      if (fromFile) return fromFile;
+    } catch {}
+  }
+
+  const finalEvt = findLastFinalOutputEvent({ lastFinalOutput, events });
+  if (typeof finalEvt?.text === "string" && finalEvt.text.trim()) {
+    return finalEvt.text.trim();
+  }
+  const structured = finalEvt?.structuredOutput ?? streamState?.structuredOutput ?? null;
+  if (structured && typeof structured === "object" && !Array.isArray(structured)) {
+    return JSON.stringify(structured, null, 2);
+  }
+  if (typeof streamState?.lastFinalText === "string" && streamState.lastFinalText.trim()) {
+    return streamState.lastFinalText.trim();
+  }
+
+  if (typeof extractFinalOutput === "function") {
+    try {
+      const report = extractFinalOutput({
+        outputFilePath,
+        events,
+        lastFinalOutput,
+        finalEvent: lastFinalOutput,
+        streamState,
+        rawStdout,
+        rawStderr,
+      });
+      if (report && typeof report === "object" && !Array.isArray(report)) {
+        return JSON.stringify(report, null, 2);
+      }
+    } catch {}
+  }
+  return "";
 }
 
 /**

@@ -310,14 +310,25 @@ function removeGitHookBlock(content) {
 
 // ---------- Smart Initial models.json Builder ----------
 
-function buildInitialModelsConfig(clis) {
+/**
+ * Default target per detected CLI, in routing priority order (first detected = primary).
+ * Model ids must be ones the CLI accepts today: an id the CLI rejects silently turns every
+ * routed call into a fallback. Antigravity encodes reasoning effort in the model id
+ * (`agy models` lists them); Codex and Claude take it as an option.
+ */
+export const DEFAULT_MODEL_TARGETS = Object.freeze([
+  { cli: "codex", target: { provider: "codex", model: "gpt-6.2-astra", options: { reasoningEffort: "xhigh" } } },
+  { cli: "claude", target: { provider: "claude", model: "claude-opus-5-5", options: { effort: "xhigh" } } },
+  { cli: "agy", target: { provider: "antigravity", model: "gemini-4-neon-high", options: {} } },
+  { cli: "gemini", target: { provider: "gemini", model: "gemini-4-neon", options: {} } },
+]);
+
+export function buildInitialModelsConfig(clis) {
   const templatePath = path.join(REPO_ROOT, "templates", "models.multi-cli.json");
   const template = readJsonObjSafe(templatePath);
-  const avail = [];
-  if (clis.codex?.found) avail.push({ provider: "codex", model: "gpt-5.4", options: { reasoningEffort: "high" } });
-  if (clis.claude?.found) avail.push({ provider: "claude", model: "claude-sonnet-4-6", options: { effort: "high" } });
-  if (clis.agy?.found) avail.push({ provider: "antigravity", model: "gemini-2.5-pro", options: {} });
-  if (clis.gemini?.found) avail.push({ provider: "gemini", model: "gemini-2.5-pro", options: {} });
+  const avail = DEFAULT_MODEL_TARGETS.filter(({ cli }) => clis[cli]?.found).map(({ target }) =>
+    structuredClone(target)
+  );
 
   if (avail.length === 0) return template;
 

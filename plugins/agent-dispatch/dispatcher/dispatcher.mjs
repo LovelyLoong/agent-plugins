@@ -45,6 +45,7 @@ import {
   classifyErrorText,
   extractJsonFromText,
   resolveDispatchStoreDir,
+  resolveFinalAnswerText,
   terminateProcessTree,
   validateDriverContract,
 } from "./driver-interface.mjs";
@@ -3588,26 +3589,28 @@ export async function runStandaloneAsk(
     }
 
     if (execRes.stopReason === "completed") {
-      let outputText = "";
-      if (fs.existsSync(attemptOutputPath)) {
-        outputText = fs.readFileSync(attemptOutputPath, "utf8").replace(/^\uFEFF/, "").trim();
-      }
+      const outputText = resolveFinalAnswerText({
+        outputFilePath: attemptOutputPath,
+        events: execRes.allEvents,
+        lastFinalOutput: execRes.lastFinalOutput,
+        streamState: execRes.streamState,
+        rawStdout: execRes.rawStdout,
+        rawStderr: execRes.rawStderr,
+        extractFinalOutput: (opts) => driver.extractFinalOutput(opts),
+      });
+
+      // A clean exit without any answer text is a failed attempt (e.g. the model gave up after a
+      // denied tool call): never report it as success, and let the next candidate target try.
       if (!outputText) {
-        const extracted = driver.extractFinalOutput({
-          outputFilePath: attemptOutputPath,
-          events: execRes.allEvents,
-          rawStdout: execRes.rawStdout,
-          rawStderr: execRes.rawStderr,
+        attempts.push({
+          target: tKey,
+          driver: driver.id,
+          ok: false,
+          stopReason: "empty_output",
+          errorClass: ERROR_CLASSES.EMPTY_OUTPUT,
+          error: `Driver '${driver.id}' exited cleanly but returned no final answer text.`,
         });
-        if (typeof extracted?.rawText === "string" && extracted.rawText.trim()) {
-          outputText = extracted.rawText.trim();
-        } else if (extracted?.report && typeof extracted.report === "object") {
-          outputText = JSON.stringify(extracted.report, null, 2);
-        } else if (typeof execRes.lastFinalOutput === "string" && execRes.lastFinalOutput.trim()) {
-          outputText = execRes.lastFinalOutput.trim();
-        } else if (typeof execRes.rawStdout === "string" && execRes.rawStdout.trim()) {
-          outputText = execRes.rawStdout.trim();
-        }
+        continue;
       }
 
       const parsedOutput = extractJsonFromText(outputText);

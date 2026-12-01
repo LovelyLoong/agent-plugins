@@ -433,7 +433,7 @@ test("8. Named routing profiles: option overlay, primary override, --effort prec
       (err) => err.code === "MODEL_ROUTE_UNRESOLVED" && /Available profiles: critical, specialist/.test(err.message)
     );
 
-    // Template multi-CLI routing: default high, critical xhigh
+    // Template multi-CLI routing: default reviewer is Codex at xhigh, critical profile stays xhigh
     const templateRoutingPath = path.resolve(AGENT_WF_ROOT, "..", "..", "templates", "models.multi-cli.json");
     const repoDef = resolveModelRouting({
       roleId: "reviewer",
@@ -441,7 +441,8 @@ test("8. Named routing profiles: option overlay, primary override, --effort prec
       homeDir: emptyHome,
       env: {},
     });
-    assert.equal(repoDef.target.options.reasoningEffort, "high");
+    assert.equal(repoDef.target.model, "gpt-6.2-astra");
+    assert.equal(repoDef.target.options.reasoningEffort, "xhigh");
 
     const repoCrit = resolveModelRouting({
       roleId: "reviewer",

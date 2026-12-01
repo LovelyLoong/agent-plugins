@@ -238,6 +238,7 @@ export const ProviderDriverContract = {
   extractFinalOutput(opts) {},                        // -> object | null (parsed structured JSON report object, or null)
 };
 ```
+- **Final answer text**: drivers report the model's final answer as the `text` of their last `final_output` event (plus `structuredOutput` for schema-constrained JSON). Free-form calls (`dispatch_call` / `dispatch_submit` / CLI `ask`) resolve `outputText` with `resolveFinalAnswerText()`: driver output file > `final_output.text` > `structuredOutput` > `extractFinalOutput()` report. Raw stdout (the provider's event stream) is never returned as the answer, and a clean exit with no answer text is a failed attempt (`errorClass: "empty_output"`) that advances to the next fallback target.
 - **Execution Safety & Reliability Rules**:
   1. **Zero `shell: true`**: All CLI drivers use `buildDirectSpawnSpec()` (`shell: false`; unwrapping Windows npm `.cmd` shims directly to `process.execPath` or isolating fallback batch wrappers via `windowsVerbatimArguments: true`).
   2. **Test Driver Fail-Closed**: Test-only drivers (`isTestOnly: true`) are disabled by default and throw `MOCK_DRIVER_FORBIDDEN` / `TEST_DRIVER_FORBIDDEN` unless explicitly enabled via strict boolean `allowTestDrivers === true` (`--allow-mock` / `--allow-test-drivers`).
