@@ -33,7 +33,7 @@ Then tell the user to **start a new conversation** (or refresh MCP servers) so t
 | Plugin | Purpose | Coupling |
 |---|---|---|
 | [`plugins/agent-dispatch/`](plugins/agent-dispatch/) | **Universal Multi-Provider Cross-Model MCP (`agent-dispatch-mcp`)** + 3-tier global model router + dual-mode workflow engine (`task` & `guard`) + built-in opt-in **`cross-review`** guard workflow & unified `hook-runner.mjs` | Zero Unity dependencies; zero third-party npm packages |
-| [`plugins/unity-pool/`](plugins/unity-pool/) | **Unity Editor & UniCLI Concurrent Lease Pool MCP (`unity-pool-mcp`)** with machine-wide concurrency quota, worktree slot isolation, warm-idle eviction, orphan reaping, and tamper-evident `AttestationReceipt v1.0.0` | Zero `agent-dispatch` runtime dependencies; zero third-party npm packages |
+| [`plugins/unity-pool/`](plugins/unity-pool/) | **Unity Editor Concurrent Lease Pool MCP (`unity-pool-mcp`)** driving Unity's official CLI (Unity 6+), UniCLI, or plain batchmode, with machine-wide concurrency quota, worktree slot isolation (Unity project may sit in a repo subfolder), warm-idle eviction, orphan reaping, and tamper-evident `AttestationReceipt v1.0.0` | Zero `agent-dispatch` runtime dependencies; zero third-party npm packages |
 
 ---
 
@@ -89,7 +89,7 @@ node ~/.agent-plugins/scripts/install.mjs --uninstall
 agent-plugins/
 ├── plugins/
 │   ├── agent-dispatch/      # Universal cross-model MCP, 3-tier router, guard workflows, hook-runner
-│   └── unity-pool/          # Standalone Unity Editor / UniCLI lease pool MCP & CLI
+│   └── unity-pool/          # Standalone Unity Editor lease pool MCP & CLI (official Unity CLI / UniCLI / batchmode)
 ├── templates/
 │   ├── models.multi-cli.json
 │   ├── policy/cross-review.default.json
@@ -108,7 +108,7 @@ agent-plugins/
 npm test
 ```
 
-Runs all `agent-dispatch` tests (core, schemas, adversarial canaries, Python wire, dispatcher + guard workflows + hook-runner + MCP E2E), all `unity-pool` tests (golden hash parity, 10-tool MCP stdio, broker hardening), installer idempotency tests, and the public-repo privacy audit.
+Runs all `agent-dispatch` tests (core, schemas, adversarial canaries, Python wire, dispatcher + guard workflows + hook-runner + MCP E2E), all `unity-pool` tests (golden hash parity, 10-tool MCP stdio, broker hardening, Unity-project-in-subfolder + official Unity CLI driver), installer idempotency tests, and the public-repo privacy audit.
 
 ## License
 

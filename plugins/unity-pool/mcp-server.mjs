@@ -425,7 +425,7 @@ export function startStdioServer(argv = process.argv.slice(2)) {
   const flags = parseCliFlags(argv);
   const stateBaseDir = flags["state-dir"] || process.env.UNITY_POOL_STATE_DIR || null;
   const receiptBaseDir = flags["receipt-dir"] || process.env.UNITY_POOL_RECEIPT_DIR || null;
-  const driverName = flags.driver || process.env.UNITY_POOL_DRIVER || "unicli";
+  const driverName = flags.driver || process.env.UNITY_POOL_DRIVER || "auto";
   const failActions = flags["mock-fail"] ? String(flags["mock-fail"]).split(",").filter(Boolean) : [];
   const driverInitOpts = {
     stateBaseDir,

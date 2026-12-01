@@ -74,6 +74,7 @@ export function adoptOrphanManagedProcessesInMemory(
         pid: proc.pid,
         slotId: known.slotId,
         slotPath: known.path,
+        projectPath: known.projectPath || known.path,
         mode: proc.mode || "headless",
         endpoint: proc.endpoint ?? null,
         driverId,
@@ -86,6 +87,7 @@ export function adoptOrphanManagedProcessesInMemory(
     if (!globalActive.slots[slotKey] && !hasActiveLease) {
       const slotId = known?.slotId || managed?.slotId || `ext:${path.basename(proc.projectPath || slotKey)}`;
       const slotPath = known?.path || managed?.slotPath || proc.projectPath;
+      const projectPath = known?.projectPath || managed?.projectPath || proc.projectPath || slotPath;
       const idleSinceMs =
         managed?.idleSinceMs ?? proc.idleSinceMs ?? proc.startedAtMs ?? managed?.startedAtMs ?? now;
       globalActive.slots[slotKey] = {
@@ -93,6 +95,7 @@ export function adoptOrphanManagedProcessesInMemory(
         repoDataDir: known ? repoDataDir : null,
         slotId,
         slotPath,
+        projectPath,
         driverId: managed?.driverId || driverId,
         state: "warm-idle",
         sessionId: null,
@@ -242,6 +245,7 @@ export async function stopReservedSlotOutsideLock(driver, quotaDir, target) {
       {
         slotId: target.slotId,
         slotPath: target.slotPath,
+        projectPath: target.projectPath || target.slotPath,
         pid: target.unityPid ?? target.pid ?? null,
         endpoint: target.endpoint ?? null,
         mode: target.mode || "headless",

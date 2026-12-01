@@ -17,7 +17,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { asyncSleep, isPidAlive, withStateLock, withStateLockAsync, writeJsonAtomic } from "./fs-lock.mjs";
-import { killProcessTree, normKey, normSlash, resolveGitRoots } from "./process-scan.mjs";
+import { killProcessTree, normKey, normSlash, readProjectUnityVersion, resolveGitRoots } from "./process-scan.mjs";
 import {
   appendAttestationReceipt,
   findReceiptById,
@@ -35,7 +35,9 @@ import {
   loadGlobalConfig,
   loadRepoConfig,
   loadRepoState,
+  resolveUnityProjectSubdir,
   saveRepoState,
+  withUnityProject,
 } from "./slots.mjs";
 import { ensurePoolWorktreeInitialized, resetBorrowedSlot, syncWorkingTreeToSlot } from "./sync.mjs";
 import {
@@ -127,7 +129,32 @@ export class PoolBroker {
     const receiptDir = getTrustedReceiptDir(roots.mainRepoRoot, this.receiptBaseDir || this.stateBaseDir);
     const globalCfg = loadGlobalConfig(quotaDir, this.globalConfigOverrides);
     const repoCfg = loadRepoConfig(dataDir, roots.mainRepoRoot, this.repoConfigOverrides);
-    return { ...roots, quotaDir, dataDir, receiptDir, globalCfg, cfg: repoCfg, sessionId: this.sessionId };
+    let project;
+    try {
+      project = resolveUnityProjectSubdir({
+        mainRepoRoot: roots.mainRepoRoot,
+        cwdRoot: roots.cwdRoot,
+        hintDir: repoOverride ? absDir : null,
+        configured: typeof repoCfg.projectSubdir === "string" ? repoCfg.projectSubdir : null,
+      });
+    } catch (err) {
+      throw makeBrokerError(BROKER_CODES.POLICY_BLOCKED, err.message, err.details || {});
+    }
+    repoCfg.projectSubdir = project.subdir;
+    const mainProjectPath = normSlash(project.subdir ? path.join(roots.mainRepoRoot, project.subdir) : roots.mainRepoRoot);
+    if (!repoCfg.unityVersion) repoCfg.unityVersion = readProjectUnityVersion(mainProjectPath);
+    return {
+      ...roots,
+      quotaDir,
+      dataDir,
+      receiptDir,
+      globalCfg,
+      cfg: repoCfg,
+      projectSubdir: project.subdir,
+      projectSource: project.source,
+      mainProjectPath,
+      sessionId: this.sessionId,
+    };
   }
 
   _resolveHashPolicy(ctx, opts = {}) {
@@ -206,11 +233,11 @@ export class PoolBroker {
       }
       return {
         slot: {
-          slotId: existingLease.slotId,
-          kind: existingLease.slotKind,
-          path: existingLease.slotPath,
+          ...withUnityProject(
+            { slotId: existingLease.slotId, kind: existingLease.slotKind, path: existingLease.slotPath, exists: true },
+            ctx.projectSubdir
+          ),
           key: existingKey,
-          exists: true,
         },
         reuseLease: true,
       };
@@ -222,14 +249,17 @@ export class PoolBroker {
         : (() => {
             const customPath = normSlash(requestedSlot);
             const customKey = normKey(customPath);
-            const isMainAlias = customKey === mainSlot.key;
-            return {
-              slotId: isMainAlias ? "main" : `ext:${path.basename(customPath)}`,
-              kind: isMainAlias ? "main" : "external-wt",
-              path: isMainAlias ? mainSlot.path : customPath,
-              key: customKey,
-              exists: fs.existsSync(customPath),
-            };
+            const isMainAlias = customKey === normKey(mainSlot.path) || customKey === mainSlot.key;
+            if (isMainAlias) return mainSlot;
+            return withUnityProject(
+              {
+                slotId: `ext:${path.basename(customPath)}`,
+                kind: "external-wt",
+                path: customPath,
+                exists: fs.existsSync(customPath),
+              },
+              ctx.projectSubdir
+            );
           })();
 
       // ALWAYS enforce taintedSlots quarantine even on explicit slot requests!
@@ -255,14 +285,13 @@ export class PoolBroker {
     }
 
     if (requestedSlot === "auto" && !inMainCwd) {
-      const found = [...slots.values()].find((s) => s.key === normKey(ctx.cwdRoot));
-      const target = found || {
-        slotId: `ext:${path.basename(ctx.cwdRoot)}`,
-        kind: "external-wt",
-        path: ctx.cwdRoot,
-        key: normKey(ctx.cwdRoot),
-        exists: true,
-      };
+      const found = [...slots.values()].find((s) => normKey(s.path) === normKey(ctx.cwdRoot));
+      const target =
+        found ||
+        withUnityProject(
+          { slotId: `ext:${path.basename(ctx.cwdRoot)}`, kind: "external-wt", path: ctx.cwdRoot, exists: true },
+          ctx.projectSubdir
+        );
       if (repoState.taintedSlots && repoState.taintedSlots[target.key]) {
         throw makeBrokerError(
           BROKER_CODES.SLOT_QUARANTINED,
@@ -340,12 +369,13 @@ export class PoolBroker {
         const managed = repoState.managedUnity[s.key] || null;
         const lease = repoState.leases[s.key] || null;
         const taint = repoState.taintedSlots?.[s.key] || null;
-        const lockfile = fs.existsSync(path.join(s.path, "Temp", "UnityLockfile"));
+        const lockfile = fs.existsSync(path.join(s.projectPath, "Temp", "UnityLockfile"));
         const borrowSafety = s.kind === "pool-wt" ? inspectSlotBorrowSafety(s, repoState, runningProcs, ctx.cfg) : null;
         return {
           slotId: s.slotId,
           kind: s.kind,
           path: s.path,
+          projectPath: s.projectPath,
           exists: s.exists ?? true,
           unityRunning: Boolean(proc),
           unityPid: proc?.pid ?? null,
@@ -531,6 +561,7 @@ export class PoolBroker {
                 slotId: slot.slotId,
                 slotKind: slot.kind,
                 slotPath: slot.path,
+                projectPath: slot.projectPath,
                 mode,
                 label: label || prev?.label || "",
                 holderPid,
@@ -561,6 +592,7 @@ export class PoolBroker {
                 repoDataDir: ctx.dataDir,
                 slotId: slot.slotId,
                 slotPath: slot.path,
+                projectPath: slot.projectPath,
                 driverId: this.driver.id,
                 state: "leased",
                 sessionId: ctx.sessionId,
@@ -684,6 +716,7 @@ export class PoolBroker {
       const handle = await this.driver.open(slot, snap, lease.mode, {
         mainPolicy: ctx.cfg.mainPolicy,
         mainRepoRoot: ctx.mainRepoRoot,
+        mainProjectPath: ctx.mainProjectPath,
         unityExe: ctx.cfg.unityExe,
         logsDir: path.join(ctx.dataDir, "logs"),
         stateBaseDir,
@@ -706,6 +739,7 @@ export class PoolBroker {
             pid: handle.pid,
             slotId: slot.slotId,
             slotPath: slot.path,
+            projectPath: slot.projectPath,
             mode: handle.mode,
             endpoint: handle.endpoint,
             driverId: this.driver.id,
@@ -753,6 +787,7 @@ export class PoolBroker {
             pid: handle.pid,
             slotId: slot.slotId,
             slotPath: slot.path,
+            projectPath: slot.projectPath,
             mode: handle.mode,
             endpoint: handle.endpoint,
             driverId: this.driver.id,
@@ -818,6 +853,7 @@ export class PoolBroker {
             managedToStop = {
               slotId: slot.slotId,
               slotPath: slot.path,
+              projectPath: slot.projectPath,
               pid: lease.unityPid ?? managed.pid ?? null,
               endpoint: lease.endpoint ?? managed.endpoint ?? null,
               mode: lease.mode || managed.mode || "headless",
@@ -980,13 +1016,19 @@ export class PoolBroker {
       const handle = {
         slotId: lease.slotId,
         slotPath: lease.slotPath,
+        projectPath: lease.projectPath || withUnityProject({ path: lease.slotPath }, ctx.projectSubdir).projectPath,
         pid: lease.unityPid ?? null,
         mode: lease.mode,
         driverId: this.driver.id,
         endpoint: lease.endpoint ?? null,
         persistent: lease.persistent !== false,
         external: Boolean(lease.external),
-        meta: { mainRepoRoot: ctx.mainRepoRoot, logsDir: path.join(ctx.dataDir, "logs"), unityExe: ctx.cfg.unityExe },
+        meta: {
+          mainRepoRoot: ctx.mainRepoRoot,
+          mainProjectPath: ctx.mainProjectPath,
+          logsDir: path.join(ctx.dataDir, "logs"),
+          unityExe: ctx.cfg.unityExe,
+        },
       };
 
       const hashPolicy =
@@ -1066,11 +1108,21 @@ export class PoolBroker {
         });
       }
 
-      const ok = runRes.exitCode === 0 && runRes.status === "pass" && !drifted;
+      // Which paths changed during the step (e.g. files Unity generates or rewrites on first import),
+      // so a drift failure is actionable instead of just two different hashes.
+      const driftedPaths = drifted
+        ? [...new Set([...Object.keys(preSnap.entryDigests || {}), ...Object.keys(postSnap.entryDigests || {})])]
+            .filter((rel) => (preSnap.entryDigests || {})[rel] !== (postSnap.entryDigests || {})[rel])
+            .sort()
+        : [];
+      // A step whose own parser says its assertions failed (e.g. zero tests executed) is not a pass,
+      // even when the tool exited 0.
+      const assertionsFailed = runRes.semantic?.assertionsPassed === false;
+      const ok = runRes.exitCode === 0 && runRes.status === "pass" && !drifted && !assertionsFailed;
       return {
         ok,
         exitCode: runRes.exitCode,
-        status: drifted && runRes.status === "pass" ? "fail" : runRes.status,
+        status: (drifted || assertionsFailed) && runRes.status === "pass" ? "fail" : runRes.status,
         operation: step.operation,
         command: runRes.command,
         durationMs: runRes.durationMs,
@@ -1079,6 +1131,7 @@ export class PoolBroker {
         workspaceHash: drifted ? `drifted:${postSnap.hash}` : preSnap.hash,
         hashPolicyDigest: preSnap.hashPolicyDigest,
         drifted,
+        ...(drifted ? { driftedPaths } : {}),
         stdout: runRes.stdout,
         stderr: runRes.stderr,
         metrics: runRes.metrics || null,
@@ -1194,6 +1247,7 @@ export class PoolBroker {
         receiptId: s.receiptId,
         workspaceHash: s.workspaceHash,
         hashPolicyDigest: s.hashPolicyDigest,
+        ...(s.drifted ? { drifted: true, driftedPaths: s.driftedPaths || [] } : {}),
         metrics: s.metrics,
         semantic: s.semantic,
       })),
@@ -1286,6 +1340,7 @@ export class PoolBroker {
         const handle = {
           slotId: lease.slotId,
           slotPath: lease.slotPath,
+          projectPath: lease.projectPath || withUnityProject({ path: lease.slotPath }, ctx.projectSubdir).projectPath,
           pid: lease.unityPid ?? managed?.pid ?? null,
           mode: lease.mode,
           driverId: this.driver.id,
@@ -1423,7 +1478,7 @@ export class PoolBroker {
     for (const s of slots) {
       if (!fs.existsSync(s.path)) continue;
       const hasProc = runningProcs.some((p) => p.projectKey === s.key);
-      const lockfile = path.join(s.path, "Temp", "UnityLockfile");
+      const lockfile = path.join(s.projectPath, "Temp", "UnityLockfile");
       if (!hasProc && fs.existsSync(lockfile)) {
         if (s.kind === "main" && ctx.cfg.mainPolicy === "attach-only" && !includeMain) {
           actions.push({
@@ -1673,6 +1728,7 @@ export class PoolBroker {
           slotKey,
           slotId: lease?.slotId || gaSlot?.slotId || managed?.slotId || "wt",
           slotPath: lease?.slotPath || gaSlot?.slotPath || managed?.slotPath || null,
+          projectPath: lease?.projectPath || gaSlot?.projectPath || managed?.projectPath || null,
           slotKind: lease?.slotKind || (managed ? "pool-wt" : null),
           pid: lease?.unityPid ?? gaSlot?.unityPid ?? managed?.pid ?? null,
           endpoint: lease?.endpoint ?? gaSlot?.endpoint ?? managed?.endpoint ?? null,
@@ -1701,7 +1757,14 @@ export class PoolBroker {
       try {
         if (v.slotPath) {
           await this.driver.close(
-            { slotId: v.slotId, slotPath: v.slotPath, pid: v.pid, endpoint: v.endpoint, mode: v.mode },
+            {
+              slotId: v.slotId,
+              slotPath: v.slotPath,
+              projectPath: v.projectPath || v.slotPath,
+              pid: v.pid,
+              endpoint: v.endpoint,
+              mode: v.mode,
+            },
             "abort"
           );
           if (v.slotKind === "pool-wt" || v.didSync) {

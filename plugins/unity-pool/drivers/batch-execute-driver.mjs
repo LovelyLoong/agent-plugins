@@ -127,7 +127,7 @@ export class BatchExecuteMethodDriver extends UnityDriverBase {
 
   async probe(slot, _osProc = null) {
     try {
-      const exe = discoverUnityExe(slot?.path || process.cwd(), this.configuredUnityExe);
+      const exe = discoverUnityExe(slot?.projectPath || slot?.path || process.cwd(), this.configuredUnityExe);
       return { ready: Boolean(exe && fs.existsSync(exe)), details: { unityExe: exe, zeroPlugin: true } };
     } catch (err) {
       return { ready: false, details: { error: err.message } };
@@ -147,28 +147,33 @@ export class BatchExecuteMethodDriver extends UnityDriverBase {
     return {
       slotId: slot.slotId,
       slotPath: slot.path,
+      projectPath: slot.projectPath || slot.path,
       pid: null,
       mode: "headless",
       driverId: this.id,
       endpoint: "batchmode://ephemeral",
       persistent: false,
       external: false,
-      meta: { mainRepoRoot: policy.mainRepoRoot || slot.path, logsDir: policy.logsDir || this.logsDir || null, unityExe: policy.unityExe || null },
+      meta: {
+        mainRepoRoot: policy.mainRepoRoot || slot.path,
+        mainProjectPath: policy.mainProjectPath || slot.projectPath || slot.path,
+        logsDir: policy.logsDir || this.logsDir || null, unityExe: policy.unityExe || null },
     };
   }
 
   async run(handle, operation, params = {}, execOpts = {}) {
-    const unityExe = discoverUnityExe(handle.meta?.mainRepoRoot || handle.slotPath, this.configuredUnityExe || handle.meta?.unityExe);
+    const projectPath = handle.projectPath || handle.slotPath;
+    const unityExe = discoverUnityExe(handle.meta?.mainProjectPath || projectPath, this.configuredUnityExe || handle.meta?.unityExe);
     const logsDir = handle.meta?.logsDir || this.logsDir || path.join(os.tmpdir(), "unity-batch-logs");
     fs.mkdirSync(logsDir, { recursive: true });
     const stamp = `${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`;
     const logPath = path.join(logsDir, `b-${handle.slotId}-${operation}-${stamp}.log`);
     const resultsXmlPath = path.join(logsDir, `n-${handle.slotId}-${operation}-${stamp}.xml`);
-    const argv = this.buildBatchArgv(handle.slotPath, operation, params, { logPath, resultsXmlPath });
+    const argv = this.buildBatchArgv(projectPath, operation, params, { logPath, resultsXmlPath });
 
     const start = Date.now();
     const spawnRes = await new Promise((resolve) => {
-      const child = spawn(unityExe, argv, { cwd: handle.slotPath, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      const child = spawn(unityExe, argv, { cwd: projectPath, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       let stderr = "";
       let finished = false;
       let statusOverride = null;

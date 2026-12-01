@@ -130,6 +130,8 @@ export function hashWorkspaceEntries({ headCommit, entries = [], policy = {} }) 
   const sorted = [...byRel.values()].sort((a, b) => codepointCmp(a.rel, b.rel));
   const h = crypto.createHash("sha256");
   h.update(`HEAD:${headCommit}\n`);
+  // Per-path digests (not part of the hash input) so callers can name exactly which paths drifted.
+  const entryDigests = {};
 
   for (const entry of sorted) {
     if (entry.kind === "file") {
@@ -138,8 +140,10 @@ export function hashWorkspaceEntries({ headCommit, entries = [], policy = {} }) 
         : Buffer.from(String(entry.content ?? ""), entry.encoding || "utf8");
       const fh = sha256Hex(normalizeBytesForHash(rawBuf));
       h.update(`F:${entry.rel}:${fh}\n`);
+      entryDigests[entry.rel] = `F:${fh}`;
     } else {
       h.update(`D:${entry.rel}\n`);
+      entryDigests[entry.rel] = "D";
     }
   }
 
@@ -149,6 +153,7 @@ export function hashWorkspaceEntries({ headCommit, entries = [], policy = {} }) 
     hashPolicyDigest,
     headCommit,
     sortedPaths: sorted.map((e) => e.rel),
+    entryDigests,
   };
 }
 

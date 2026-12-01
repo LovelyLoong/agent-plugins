@@ -146,7 +146,7 @@ export class MockUnityDriver extends UnityDriverBase {
       );
       next.push({
         pid: fakePid,
-        projectPath: slot.path,
+        projectPath: slot.projectPath || slot.path,
         projectKey: slot.key,
         mode,
         endpoint,
@@ -278,7 +278,7 @@ export class MockUnityDriver extends UnityDriverBase {
     }
     this._withProcLock(null, () => {
       const procs = this._loadProcs();
-      const key = normKey(handle.slotPath);
+      const key = normKey(handle.projectPath || handle.slotPath);
       const next = procs.filter((p) => p.projectKey !== key);
       this._saveProcs(next);
     });

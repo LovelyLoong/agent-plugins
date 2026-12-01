@@ -78,7 +78,7 @@ async function main() {
 
     const stateBaseDir = flags["state-dir"] || process.env.UNITY_POOL_STATE_DIR || null;
     const receiptBaseDir = flags["receipt-dir"] || process.env.UNITY_POOL_RECEIPT_DIR || null;
-    const driverName = flags.driver || process.env.UNITY_POOL_DRIVER || "unicli";
+    const driverName = flags.driver || process.env.UNITY_POOL_DRIVER || "auto";
     const driverInitOpts = { stateBaseDir };
     const driver = createDriverByName(driverName, driverInitOpts);
 

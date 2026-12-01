@@ -1,14 +1,30 @@
 ---
 name: unity-pool
 description: >-
-  Unity Editor & UniCLI concurrent lease pool MCP/CLI scheduler (unity-pool-mcp): safely run Unity compilation, EditMode/PlayMode tests, and GUI Play Mode validation across parallel AI agent sessions with machine-wide concurrency quotas and tamper-evident AttestationReceipt v1.0.0 proofs.
+  Unity Editor concurrent lease pool MCP/CLI scheduler (unity-pool-mcp) driving Unity's official CLI (Unity 6+), UniCLI, or plain batchmode: safely run Unity compilation, EditMode/PlayMode tests, and GUI Play Mode validation across parallel AI agent sessions with machine-wide concurrency quotas and tamper-evident AttestationReceipt v1.0.0 proofs. Works when the Unity project sits in a subfolder of the Git repo.
 ---
 
 # Unity Pool — `unity-pool-mcp` Concurrent Lease Broker
 
 `unity-pool-mcp` is a standalone, zero-dependency MCP Stdio Server and CLI that coordinates concurrent AI agent access to Unity Editor instances. It prevents workspace lock races, runaway popup Editor launches, memory exhaustion, and dirty worktree leakage.
 
-> **Important (Global MCP Usage)**: When `unity-pool-mcp` is installed globally (e.g. under `~/.agent-plugins`), **always pass `repo: "<absolute-path-to-unity-project>"`** on every MCP tool call (`unity_pool_status`, `unity_pool_submit`, `unity_pool_run`, `unity_pool_acquire`, `unity_pool_exec`, `unity_pool_release`, `unity_pool_doctor`, `unity_pool_get_receipt`).
+> **Important (Global MCP Usage)**: When `unity-pool-mcp` is installed globally (e.g. under `~/.agent-plugins`), **always pass `repo: "<absolute-path-to-unity-project>"`** on every MCP tool call (`unity_pool_status`, `unity_pool_submit`, `unity_pool_run`, `unity_pool_acquire`, `unity_pool_exec`, `unity_pool_release`, `unity_pool_doctor`, `unity_pool_get_receipt`). Either the Git repo root or the Unity project folder inside it works.
+
+---
+
+## Drivers
+
+The MCP server and CLI pick a driver at startup (`--driver <id>` or `UNITY_POOL_DRIVER`; default `auto`):
+
+| Driver | When `auto` picks it | What it does |
+|---|---|---|
+| `unity-cli` | Unity's official CLI (`unity`) is installed (`winget install Unity.CLI`) | Headless: `unity run` (import + compile) and `unity test` (EditMode/PlayMode, NUnit report). GUI: attaches to an Editor you opened, through `unity recompile` / `unity command`; that needs the Unity Pipeline package in the project (`unity pipeline install`), which the driver never adds on its own. Unity 6+. |
+| `unicli` | No official CLI, UniCLI installed | Persistent Editor over UniCLI named pipes |
+| `batch-execute` | Neither CLI installed | Plain `Unity.exe -batchmode`; nothing to install |
+
+## Unity Project in a Subfolder
+
+Slots are always whole Git worktrees (`<repo>_wt1`, `<repo>_wt2`), so sync and reset cover the entire repo; Unity is pointed at the project folder inside the worktree. That folder is resolved in this order: `projectSubdir` in `<repo>/.unity-pool.json` -> the `repo` path you passed, when it is (or is inside) a Unity project -> the repo root -> the only Unity project found within two folder levels. Several projects and no hint is refused rather than guessed. `unity_pool_status` shows both `path` (the worktree) and `projectPath` (what Unity opens) for every slot.
 
 ---
 
@@ -63,9 +79,9 @@ Standardized `operation` values: `compile`, `test_editmode`, `test_playmode`, `b
 # Status
 node ~/.agent-plugins/plugins/unity-pool/cli.mjs status --repo /abs/path/to/unity-project
 
-# Headless compile (default driver: unicli; use --driver batch-execute if UniCLI is not installed)
+# Headless compile (default driver: auto -> unity-cli / unicli / batch-execute)
 node ~/.agent-plugins/plugins/unity-pool/cli.mjs run --repo /abs/path/to/unity-project \
-  --slot auto --mode headless --driver unicli -- Compile
+  --slot auto --mode headless -- Compile
 
 # Doctor / clear quarantined slots
 node ~/.agent-plugins/plugins/unity-pool/cli.mjs doctor --repo /abs/path/to/unity-project --clear-tainted

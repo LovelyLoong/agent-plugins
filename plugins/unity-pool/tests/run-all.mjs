@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Master test runner for standalone `tools/unity-pool-mcp/`.
- * Runs all 3 test suites (golden hash parity, MCP stdio 10-tool + async worker/cancel, broker hardening).
+ * Runs all test suites (golden hash parity, MCP stdio 10-tool + async worker/cancel, broker hardening,
+ * Unity-project-in-subdirectory + official Unity CLI driver).
  */
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -12,6 +13,7 @@ const suites = [
   { name: "hash-golden", file: path.join(__dirname, "hash-golden.test.mjs") },
   { name: "mcp-server", file: path.join(__dirname, "mcp-server.test.mjs") },
   { name: "broker-hardening", file: path.join(__dirname, "broker-hardening.test.mjs") },
+  { name: "unity-cli-subdir", file: path.join(__dirname, "unity-cli-subdir.test.mjs") },
 ];
 
 const results = [];

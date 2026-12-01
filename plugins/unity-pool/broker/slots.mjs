@@ -66,7 +66,7 @@ export function defaultRepoConfig(mainRepoRoot) {
   const repoFile = loadRepoPoolJson(mainRepoRoot);
   return {
     schemaVersion: "1.0.0",
-    driver: repoFile.driver || "unicli",
+    driver: repoFile.driver || "auto",
     mainPolicy: repoFile.mainPolicy || "attach-only",
     maxWorktrees: Number(repoFile.maxWorktrees ?? 2),
     leaseTtlSeconds: Number(repoFile.leaseTtlSeconds ?? 360),
@@ -75,6 +75,7 @@ export function defaultRepoConfig(mainRepoRoot) {
     unityVersion: readProjectUnityVersion(mainRepoRoot),
     unityExe: repoFile.unityExe || null,
     unicliExe: repoFile.unicliExe || null,
+    projectSubdir: typeof repoFile.projectSubdir === "string" ? repoFile.projectSubdir : null,
     sideEffectRules: Array.isArray(repoFile.sideEffectRules) ? repoFile.sideEffectRules : [],
     syncExcludePaths: Array.isArray(repoFile.syncExcludePaths) ? repoFile.syncExcludePaths : [],
     postInitHook: repoFile.postInitHook || null,
@@ -128,23 +129,140 @@ export function saveRepoState(dataDir, state) {
   writeJsonAtomic(path.join(dataDir, "state.json"), state);
 }
 
+const PROJECT_SCAN_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "Library",
+  "Temp",
+  "Logs",
+  "obj",
+  "Build",
+  "Builds",
+  "UserSettings",
+]);
+
+function isUnityProjectDir(dir) {
+  return fs.existsSync(path.join(dir, "ProjectSettings", "ProjectVersion.txt"));
+}
+
+function normalizeSubdir(rel) {
+  // Plain separator swap: normSlash() resolves to an absolute path, which would turn "" into the cwd.
+  const s = String(rel || "").replace(/\\/g, "/").replace(/^\.\/?/, "").replace(/^\/+|\/+$/g, "");
+  return s === "." ? "" : s;
+}
+
+function findUnityProjectDirs(rootDir, maxDepth) {
+  const hits = [];
+  const walk = (dir, depth) => {
+    if (depth > maxDepth) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith(".") || PROJECT_SCAN_SKIP_DIRS.has(ent.name)) continue;
+      const child = path.join(dir, ent.name);
+      if (isUnityProjectDir(child)) {
+        hits.push(child);
+        continue; // a Unity project never nests another one we should pick
+      }
+      walk(child, depth + 1);
+    }
+  };
+  walk(rootDir, 1);
+  return hits;
+}
+
+/**
+ * Resolve where the Unity project lives inside the Git worktree, as a POSIX path relative to the
+ * worktree root ("" when the worktree root IS the Unity project).
+ *
+ * Order: explicit `projectSubdir` config -> the directory the caller passed as `repo` (or one of its
+ * parents up to the worktree root) when it is a Unity project -> the worktree root itself -> a single
+ * Unity project found within two directory levels. Several candidates without a hint is ambiguous and
+ * throws, because silently picking one would compile the wrong project.
+ *
+ * @returns {{ subdir: string, source: "config"|"repo-arg"|"root"|"scan"|"none", candidates?: string[] }}
+ */
+export function resolveUnityProjectSubdir({ mainRepoRoot, cwdRoot = null, hintDir = null, configured = null }) {
+  const root = path.resolve(cwdRoot || mainRepoRoot);
+  if (typeof configured === "string") {
+    const subdir = normalizeSubdir(configured);
+    const dir = path.join(root, subdir);
+    if (!isUnityProjectDir(dir)) {
+      const err = new Error(
+        `Configured projectSubdir '${configured}' is not a Unity project (missing ${normSlash(path.join(dir, "ProjectSettings", "ProjectVersion.txt"))}).`
+      );
+      err.code = "POLICY_BLOCKED";
+      throw err;
+    }
+    return { subdir, source: "config" };
+  }
+
+  if (hintDir) {
+    let dir = path.resolve(hintDir);
+    const rootKey = normKey(root);
+    const inside = (d) => normKey(d) === rootKey || normKey(d).startsWith(`${rootKey}/`);
+    while (inside(dir)) {
+      if (isUnityProjectDir(dir)) {
+        return { subdir: normalizeSubdir(path.relative(root, dir)), source: "repo-arg" };
+      }
+      if (normKey(dir) === rootKey) break;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+
+  if (isUnityProjectDir(root)) return { subdir: "", source: "root" };
+
+  const found = findUnityProjectDirs(root, 2);
+  if (found.length === 1) {
+    return { subdir: normalizeSubdir(path.relative(root, found[0])), source: "scan" };
+  }
+  if (found.length > 1) {
+    const candidates = found.map((d) => normalizeSubdir(path.relative(root, d)));
+    const err = new Error(
+      `Found ${found.length} Unity projects in ${normSlash(root)} (${candidates.join(", ")}). ` +
+        `Pass repo=<path to the Unity project folder> or set "projectSubdir" in .unity-pool.json.`
+    );
+    err.code = "POLICY_BLOCKED";
+    err.details = { candidates };
+    throw err;
+  }
+  return { subdir: "", source: "none" };
+}
+
+/**
+ * Attach the Unity project location to a slot. `path` stays the Git worktree root (sync, hashing,
+ * dirty checks); `projectPath` is what Unity opens; `key` identifies the slot by its Unity project,
+ * because that is the path a running Unity process reports via -projectPath.
+ */
+export function withUnityProject(slot, projectSubdir = "") {
+  const projectPath = normSlash(projectSubdir ? path.join(slot.path, projectSubdir) : slot.path);
+  return { ...slot, path: normSlash(slot.path), projectPath, key: normKey(projectPath) };
+}
+
 export function listKnownWorktrees(mainRepoRoot, cfg) {
+  const subdir = normalizeSubdir(cfg?.projectSubdir || "");
   const slots = new Map();
   const mainNorm = normSlash(mainRepoRoot);
-  slots.set("main", { slotId: "main", kind: "main", path: mainNorm, key: normKey(mainNorm), exists: true });
+  slots.set("main", withUnityProject({ slotId: "main", kind: "main", path: mainNorm, exists: true }, subdir));
 
   const parentDir = path.dirname(mainRepoRoot);
   const baseName = path.basename(mainRepoRoot);
   for (let i = 1; i <= Math.max(1, Number(cfg.maxWorktrees || 2)); i++) {
     const wtId = `wt${i}`;
     const wtPath = normSlash(path.join(parentDir, `${baseName}_${wtId}`));
-    slots.set(wtId, {
-      slotId: wtId,
-      kind: "pool-wt",
-      path: wtPath,
-      key: normKey(wtPath),
-      exists: fs.existsSync(path.join(wtPath, ".git")),
-    });
+    slots.set(
+      wtId,
+      withUnityProject(
+        { slotId: wtId, kind: "pool-wt", path: wtPath, exists: fs.existsSync(path.join(wtPath, ".git")) },
+        subdir
+      )
+    );
   }
 
   try {
@@ -156,10 +274,10 @@ export function listKnownWorktrees(mainRepoRoot, cfg) {
       if (!line.startsWith("worktree ")) continue;
       const wtPath = normSlash(line.slice("worktree ".length).trim());
       const wtKey = normKey(wtPath);
-      const already = [...slots.values()].find((s) => s.key === wtKey);
+      const already = [...slots.values()].find((s) => normKey(s.path) === wtKey);
       if (!already) {
         const dynId = `ext:${path.basename(wtPath)}`;
-        slots.set(dynId, { slotId: dynId, kind: "external-wt", path: wtPath, key: wtKey, exists: true });
+        slots.set(dynId, withUnityProject({ slotId: dynId, kind: "external-wt", path: wtPath, exists: true }, subdir));
       }
     }
   } catch {}

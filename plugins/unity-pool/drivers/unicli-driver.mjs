@@ -276,7 +276,7 @@ export class UniCliDriver extends UnityDriverBase {
     if (!slot) {
       return { ready: Boolean(exe), details: { unicliExe: exe } };
     }
-    const pipe = osProc?.endpoint || computeUniCliPipe(slot.path);
+    const pipe = osProc?.endpoint || computeUniCliPipe(slot.projectPath || slot.path);
     const pipeReady = listActiveUniCliPipes().has(pipe.toLowerCase());
     return { ready: Boolean(exe && pipeReady), details: { unicliExe: exe, pipe, pipeReady } };
   }
@@ -293,7 +293,7 @@ export class UniCliDriver extends UnityDriverBase {
   async open(slot, _snapshot, mode = "headless", policy = {}) {
     const procs = await this.discoverProcesses();
     let proc = procs.find((p) => p.projectKey === slot.key);
-    const pipe = computeUniCliPipe(slot.path);
+    const pipe = computeUniCliPipe(slot.projectPath || slot.path);
     const isManagedExisting = Boolean(
       proc &&
         ((typeof policy.isManagedPid === "function" && policy.isManagedPid(proc.pid, proc)) ||
@@ -304,7 +304,10 @@ export class UniCliDriver extends UnityDriverBase {
       if (!isManagedExisting) {
         throw new Error(`Slot '${slot.slotId}' has an external headless Unity (PID ${proc.pid}); refusing to stop.`);
       }
-      await this.close({ slotId: slot.slotId, slotPath: slot.path, pid: proc.pid, endpoint: pipe }, "stop");
+      await this.close(
+        { slotId: slot.slotId, slotPath: slot.path, projectPath: slot.projectPath, pid: proc.pid, endpoint: pipe },
+        "stop"
+      );
       proc = null;
     }
 
@@ -319,15 +322,15 @@ export class UniCliDriver extends UnityDriverBase {
         throw err;
       }
 
-      const unityExe = discoverUnityExe(policy.mainRepoRoot || slot.path, this.configuredUnityExe || policy.unityExe);
+      const unityExe = discoverUnityExe(policy.mainProjectPath || slot.projectPath || slot.path, this.configuredUnityExe || policy.unityExe);
       const logsDir = policy.logsDir || this.logsDir || path.join(os.tmpdir(), "unity-pool-logs");
       fs.mkdirSync(logsDir, { recursive: true });
       const logPath = path.join(logsDir, `unity-${slot.slotId.replace(/[^a-zA-Z0-9_-]/g, "_")}.log`);
-      const args = ["-projectPath", slot.path, "-logFile", logPath];
+      const args = ["-projectPath", slot.projectPath || slot.path, "-logFile", logPath];
       if (mode === "headless") args.push("-batchmode", "-nographics");
 
       const child = spawn(unityExe, args, {
-        cwd: slot.path,
+        cwd: slot.projectPath || slot.path,
         detached: true,
         stdio: "ignore",
         windowsHide: mode === "headless",
@@ -346,6 +349,7 @@ export class UniCliDriver extends UnityDriverBase {
           return {
             slotId: slot.slotId,
             slotPath: slot.path,
+            projectPath: slot.projectPath || slot.path,
             pid: proc.pid,
             mode: proc.mode,
             driverId: this.id,
@@ -379,7 +383,7 @@ export class UniCliDriver extends UnityDriverBase {
       throw err;
     }
 
-    const pipe = handle.endpoint || computeUniCliPipe(handle.slotPath);
+    const pipe = handle.endpoint || computeUniCliPipe(handle.projectPath || handle.slotPath);
     const pipeWaitDeadline = Date.now() + 45000;
     while (!listActiveUniCliPipes().has(pipe.toLowerCase()) && Date.now() < pipeWaitDeadline) {
       if (handle.pid && !isPidAlive(handle.pid)) break;
@@ -392,9 +396,9 @@ export class UniCliDriver extends UnityDriverBase {
     }
 
     const argv = this.mapOperationToArgv(operation, params);
-    const env = { ...process.env, UNICLI_PROJECT: handle.slotPath, UNITY_POOL_BYPASS: "1" };
+    const env = { ...process.env, UNICLI_PROJECT: handle.projectPath || handle.slotPath, UNITY_POOL_BYPASS: "1" };
     let res = await spawnAsyncCaptured(exe, argv, {
-      cwd: handle.slotPath,
+      cwd: handle.projectPath || handle.slotPath,
       env,
       deadlineMs: execOpts.deadlineMs || 240000,
       signal: execOpts.signal || null,
@@ -409,7 +413,7 @@ export class UniCliDriver extends UnityDriverBase {
       await asyncSleep(500, execOpts.signal || null);
       if (listActiveUniCliPipes().has(pipe.toLowerCase())) {
         res = await spawnAsyncCaptured(exe, argv, {
-          cwd: handle.slotPath,
+          cwd: handle.projectPath || handle.slotPath,
           env,
           deadlineMs: execOpts.deadlineMs || 240000,
           signal: execOpts.signal || null,
@@ -435,13 +439,13 @@ export class UniCliDriver extends UnityDriverBase {
 
   async close(handle, disposition = "release") {
     const exe = discoverRealUnicliExe(this.configuredUnicliExe);
-    const pipe = handle.endpoint || computeUniCliPipe(handle.slotPath);
+    const pipe = handle.endpoint || computeUniCliPipe(handle.projectPath || handle.slotPath);
 
     if (disposition === "release") {
       if (exe && listActiveUniCliPipes().has(pipe.toLowerCase())) {
         const pmRes = await spawnAsyncCaptured(exe, ["exec", "PlayMode.Exit"], {
-          cwd: handle.slotPath,
-          env: { ...process.env, UNICLI_PROJECT: handle.slotPath, UNITY_POOL_BYPASS: "1" },
+          cwd: handle.projectPath || handle.slotPath,
+          env: { ...process.env, UNICLI_PROJECT: handle.projectPath || handle.slotPath, UNITY_POOL_BYPASS: "1" },
           deadlineMs: 10000,
         });
         return { clean: pmRes.exitCode === 0, ...(pmRes.exitCode !== 0 ? { error: pmRes.stderr || "PlayMode.Exit failed" } : {}) };
@@ -453,8 +457,8 @@ export class UniCliDriver extends UnityDriverBase {
     if (handle.pid && isPidAlive(handle.pid)) {
       if (disposition === "stop" && exe && listActiveUniCliPipes().has(pipe.toLowerCase())) {
         await spawnAsyncCaptured(exe, ["exec", "Eval", "--code", "UnityEditor.EditorApplication.Exit(0); return true;"], {
-          cwd: handle.slotPath,
-          env: { ...process.env, UNICLI_PROJECT: handle.slotPath, UNITY_POOL_BYPASS: "1" },
+          cwd: handle.projectPath || handle.slotPath,
+          env: { ...process.env, UNICLI_PROJECT: handle.projectPath || handle.slotPath, UNITY_POOL_BYPASS: "1" },
           deadlineMs: 6000,
         });
         const waitUntil = Date.now() + 8000;
@@ -472,7 +476,7 @@ export class UniCliDriver extends UnityDriverBase {
     }
     const dead = !handle.pid || !isPidAlive(handle.pid);
     if (dead && handle.slotPath) {
-      const lockfile = path.join(handle.slotPath, "Temp", "UnityLockfile");
+      const lockfile = path.join(handle.projectPath || handle.slotPath, "Temp", "UnityLockfile");
       try {
         if (fs.existsSync(lockfile)) fs.rmSync(lockfile, { force: true });
       } catch {}

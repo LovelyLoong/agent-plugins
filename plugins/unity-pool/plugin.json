@@ -1,7 +1,7 @@
 {
   "name": "unity-pool",
   "displayName": "Unity Pool (Concurrent Unity Editor Lease Broker)",
-  "description": "Standalone zero-dependency MCP server and CLI lease broker for Unity Editor & UniCLI: enforces machine-wide concurrency quotas, background worktree slot isolation, warm-idle eviction, and AttestationReceipt v1.0.0 proofs.",
+  "description": "Standalone zero-dependency MCP server and CLI lease broker for Unity Editor (official Unity CLI, UniCLI, or batchmode): enforces machine-wide concurrency quotas, background worktree slot isolation, warm-idle eviction, and AttestationReceipt v1.0.0 proofs.",
   "version": "1.0.0",
   "author": {
     "name": "LovelyLoong",
