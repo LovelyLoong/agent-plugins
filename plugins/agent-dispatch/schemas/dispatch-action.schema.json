@@ -1,0 +1,396 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-wf.local/schemas/v1/dispatch-action.schema.json",
+  "title": "Agent Workflow Dispatch Action (Core -> HostAdapter Wire Contract)",
+  "description": "Serialized non-blocking action yielded by the Workflow Core to any HostAdapter. Persisted atomically in outboxState='dispatch_pending' before external dispatch; enables clean process exit and idempotent crash-safe resume via actionId and resumeToken.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "actionType",
+    "actionId",
+    "attemptId",
+    "slug",
+    "stepId",
+    "round",
+    "outboxState",
+    "issuedAt",
+    "policyDigest",
+    "role",
+    "routing",
+    "isolation",
+    "contextSlice",
+    "outputContract",
+    "resumeToken",
+    "checkpointRef"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "description": "Pinned wire protocol version."
+    },
+    "actionType": {
+      "const": "dispatch",
+      "description": "Action discriminator."
+    },
+    "actionId": {
+      "type": "string",
+      "pattern": "^act_[a-zA-Z0-9_-]{6,64}$",
+      "description": "Idempotency key for this dispatch intent. Replaying the same actionId after crash/timeout does NOT increment round."
+    },
+    "attemptId": {
+      "type": "string",
+      "pattern": "^att_[a-zA-Z0-9_-]{6,64}$",
+      "description": "Logical attempt identifier correlating checkpoint, receipts, and gate verdicts."
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,96}$",
+      "description": "Workflow task identifier."
+    },
+    "stepId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+      "description": "Deterministic workflow step ID (e.g., 'review.round-1')."
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1-based execution round counter for this workflow stage."
+    },
+    "outboxState": {
+      "type": "string",
+      "enum": ["dispatch_pending", "dispatched"],
+      "description": "Outbox intent state persisted atomically BEFORE external host dispatch."
+    },
+    "maxAutoRounds": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Configured automatic circuit-breaker ceiling for visibility in host UI/logs."
+    },
+    "issuedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "policyDigest": {
+      "$ref": "#/$defs/sha256Digest",
+      "description": "SHA-256 of the active ProjectProfile + verification-matrix.json frozen at dispatch time."
+    },
+    "role": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "revision", "specPath", "specHash"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{1,47}$"
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "specPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Repo-relative path to the hot-editable roles/<id>.md file."
+        },
+        "specHash": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "SHA-256 of the role markdown file at dispatch time."
+        }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "fallbackTargets", "resolutionTrace"],
+      "description": "Result of 3-Tier Global Model Router (per-run > user-home > project-default + role-hint). Always uses neutral 'provider' (never host-specific field names).",
+      "properties": {
+        "target": { "$ref": "#/$defs/resolvedModelTarget" },
+        "fallbackTargets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/resolvedModelTarget" },
+          "description": "Ordered backup targets to try if primary target hits quota exhaustion or provider unavailability."
+        },
+        "resolutionTrace": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["tier", "source", "matched"],
+            "properties": {
+              "tier": {
+                "type": "string",
+                "enum": ["per-run", "user-home", "project-default", "role-hint"]
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Config file path, env var name, or CLI flag inspected (never contains secrets)."
+              },
+              "matched": { "type": "boolean" },
+              "note": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "isolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "workspaceRoot", "allowedWritePaths", "guards"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["read-only", "shared-write", "isolated-worktree"]
+        },
+        "workspaceRoot": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute normalized path where the dispatched worker executes."
+        },
+        "allowedWritePaths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Resolved repo-relative paths/globs writable by the worker."
+        },
+        "worktreePolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sourceRoot", "seedUncommitted", "handoff"],
+          "properties": {
+            "sourceRoot": { "type": "string", "minLength": 1 },
+            "seedUncommitted": { "type": "boolean" },
+            "handoff": {
+              "type": "string",
+              "enum": ["none", "patch-export", "branch-merge", "discard-on-fail"]
+            }
+          }
+        },
+        "guards": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["preDispatchCodeHash", "preDispatchWorktreeHash", "codeHashPolicyDigest"],
+          "properties": {
+            "preDispatchCodeHash": {
+              "$ref": "#/$defs/sha256Digest",
+              "description": "Canonical ws-hash/v1 codeHash of business/source files (binds attestation receipts)."
+            },
+            "preDispatchWorktreeHash": {
+              "$ref": "#/$defs/sha256Digest",
+              "description": "Canonical ws-hash/v1 worktreeHash including docs and excluding only allowedWritePaths (enforces strict READ_ONLY_VIOLATION)."
+            },
+            "codeHashPolicyDigest": {
+              "$ref": "#/$defs/sha256Digest",
+              "description": "Canonical SHA-256 of the codeHash ignore/CRLF policy; matched against receipt.workspaceSnapshot.hashPolicyDigest."
+            },
+            "preDispatchSpecHash": {
+              "$ref": "#/$defs/sha256Digest",
+              "description": "SHA-256 of spec.md at dispatch time (enforces SPEC_TAMPERED)."
+            }
+          }
+        }
+      }
+    },
+    "contextSlice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "budgetBytes",
+        "actualBytes",
+        "baseCommit",
+        "specPath",
+        "checklistIds",
+        "changedFiles",
+        "changedFilesTruncated",
+        "requiredChecks",
+        "artifactRefs",
+        "inlineBrief",
+        "promptDigest"
+      ],
+      "properties": {
+        "budgetBytes": { "type": "integer", "minimum": 1024 },
+        "actualBytes": { "type": "integer", "minimum": 0 },
+        "baseCommit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "specPath": { "type": "string", "minLength": 1 },
+        "checklistIds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "changedFiles": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "path"],
+            "properties": {
+              "status": { "type": "string", "minLength": 1, "maxLength": 4 },
+              "path": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "changedFilesTruncated": { "type": "boolean" },
+        "requiredChecks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["checkId", "challengeId", "checkDefinitionDigest", "level", "source", "runnerHint"],
+            "properties": {
+              "checkId": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+              },
+              "challengeId": {
+                "type": "string",
+                "pattern": "^chg_[a-zA-Z0-9_-]{6,64}$",
+                "description": "Per-round nonce bound to (slug, attemptId, preDispatchCodeHash, checkDefinitionDigest); echoed into AttestationReceipt."
+              },
+              "checkDefinitionDigest": {
+                "$ref": "#/$defs/sha256Digest",
+                "description": "SHA-256 of the immutable check recipe & semantic assertions from verification-matrix.json."
+              },
+              "level": { "type": "string", "minLength": 1 },
+              "source": {
+                "type": "string",
+                "enum": ["matrix-floor", "agent-escalation"]
+              },
+              "runnerHint": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Verifier tool or MCP server hint explaining how to obtain a trusted AttestationReceipt."
+              },
+              "commandSummary": {
+                "type": "string",
+                "description": "Human-readable command or MCP invocation matching the profile recipe catalog."
+              }
+            }
+          }
+        },
+        "artifactRefs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "path"],
+            "properties": {
+              "kind": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "minLength": 1 },
+              "sha256": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        },
+        "priorRoundSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["round", "verdict", "blockingFindingsCount"],
+          "properties": {
+            "round": { "type": "integer", "minimum": 1 },
+            "verdict": { "type": "string", "minLength": 1 },
+            "blockingFindingsCount": { "type": "integer", "minimum": 0 },
+            "findingsPath": { "type": "string" }
+          }
+        },
+        "inlineBrief": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Bounded dispatch prompt assembled from role spec + contextSlice."
+        },
+        "promptDigest": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "SHA-256 of the rendered prompt delivered to the worker for audit reproducibility."
+        }
+      }
+    },
+    "outputContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outputPath", "outputSchemaRef", "postActionGateCommand"],
+      "properties": {
+        "outputPath": { "type": "string", "minLength": 1 },
+        "outputSchemaRef": { "type": "string", "minLength": 1 },
+        "postActionGateCommand": { "type": "string", "minLength": 1 }
+      }
+    },
+    "resumeToken": {
+      "type": "string",
+      "pattern": "^res_[a-zA-Z0-9._-]{12,256}$",
+      "description": "Opaque correlation token binding slug, attemptId, actionId, round, and preDispatchCodeHash for crash-safe resume."
+    },
+    "checkpointRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checkpointId", "path", "stateHash"],
+      "properties": {
+        "checkpointId": { "type": "string", "minLength": 4 },
+        "path": { "type": "string", "minLength": 1 },
+        "stateHash": { "$ref": "#/$defs/sha256Digest" }
+      }
+    },
+    "batch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["batchId", "branchId", "totalBranches", "joinPolicy"],
+      "description": "Optional metadata when this DispatchAction is one branch of a parallel fan-out.",
+      "properties": {
+        "batchId": { "type": "string", "minLength": 4 },
+        "branchId": { "type": "string", "minLength": 1 },
+        "totalBranches": { "type": "integer", "minimum": 2 },
+        "joinPolicy": {
+          "type": "string",
+          "enum": ["all", "quorum", "first-pass"]
+        }
+      }
+    },
+    "hostAdapterPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapterId", "asyncMode", "payload"],
+      "description": "Optional pre-rendered HostAdapter execution payload (populated exclusively by HostAdapter layer, never Core).",
+      "properties": {
+        "adapterId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+        },
+        "asyncMode": {
+          "type": "string",
+          "enum": ["non-blocking-yield", "blocking-cli", "manual-handoff"]
+        },
+        "payload": { "type": "object" }
+      }
+    },
+    "extensions": {
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "resolvedModelTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model", "resolvedFrom"],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "options": { "type": "object" },
+        "resolvedFrom": {
+          "type": "string",
+          "enum": ["per-run", "user-home", "project-default", "role-hint", "fallback"]
+        },
+        "fallbackReason": {
+          "type": "string",
+          "description": "Human-readable description of when this fallback target applies."
+        }
+      }
+    }
+  }
+}

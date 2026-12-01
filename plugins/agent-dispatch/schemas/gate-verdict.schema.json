@@ -1,0 +1,358 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-wf.local/schemas/v1/gate-verdict.schema.json",
+  "title": "Policy-as-Code Gate Admission Verdict",
+  "description": "Deterministic admission decision emitted by Core Gate. Explicitly separates policy admission (decision/policyValid) from the reviewer's domain verdict (reviewOutcome) so policy violations reject in-place without burning review round budget.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "verdictId",
+    "gate",
+    "decision",
+    "ok",
+    "policyValid",
+    "reviewOutcome",
+    "evaluatedAt",
+    "subject",
+    "policyContext",
+    "violations",
+    "warnings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "description": "Pinned gate verdict contract version."
+    },
+    "verdictId": {
+      "type": "string",
+      "pattern": "^gv_[a-zA-Z0-9_-]{6,64}$",
+      "description": "Unique identifier for this gate evaluation."
+    },
+    "gate": {
+      "type": "string",
+      "enum": [
+        "prepare-dispatch",
+        "verify-output",
+        "phase-end-docsync",
+        "check-ready",
+        "custom"
+      ],
+      "description": "Lifecycle checkpoint where this policy admission decision occurred."
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["allow", "deny"],
+      "description": "Binary policy admission outcome. 'allow' means the submission/transition is policy-valid (even if reviewOutcome is 'FAIL'). 'deny' means policy failed and state MUST NOT burn round budget."
+    },
+    "ok": {
+      "type": "boolean",
+      "description": "Convenience mirror of decision === 'allow'."
+    },
+    "policyValid": {
+      "type": "boolean",
+      "description": "Explicit mirror of decision === 'allow', separated cleanly from reviewOutcome."
+    },
+    "reviewOutcome": {
+      "type": ["string", "null"],
+      "enum": ["PASS", "FAIL", "BLOCKED", "BLOCKED_ENV", "BLOCKED_TOOL", null],
+      "description": "Domain outcome reported by the reviewer when gate === 'verify-output' and report was readable; null otherwise."
+    },
+    "evaluatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slug", "workspaceRoot", "codeHash"],
+      "properties": {
+        "slug": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+        },
+        "attemptId": {
+          "type": "string",
+          "pattern": "^att_[a-zA-Z0-9_-]{6,64}$"
+        },
+        "stepId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "workspaceRoot": {
+          "type": "string",
+          "minLength": 1
+        },
+        "codeHash": {
+          "$ref": "#/$defs/sha256Digest"
+        },
+        "worktreeHash": {
+          "$ref": "#/$defs/sha256Digest"
+        },
+        "specHash": {
+          "$ref": "#/$defs/sha256Digest"
+        }
+      }
+    },
+    "policyContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profileId",
+        "verificationFloorLevel",
+        "effectiveLevel",
+        "requiredChecks",
+        "verifiedChecks",
+        "missingChecks"
+      ],
+      "properties": {
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Active project profile identifier."
+        },
+        "policyDigest": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "SHA-256 of the project profile & verification-matrix evaluated by this gate."
+        },
+        "verificationFloorLevel": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Deterministic minimum level computed from Path-Based Verification Matrix."
+        },
+        "effectiveLevel": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Effective level after monotonic agent escalation (>= floor)."
+        },
+        "requiredChecks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "verifiedChecks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "missingChecks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "docSyncAdapterId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "violations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/violation" },
+      "description": "Blocking policy violations. Empty iff decision === 'allow'."
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/warning" },
+      "description": "Non-blocking advisories (e.g., P2/P3 findings, concurrent init warning, quota fallback)."
+    },
+    "checks": {
+      "type": "array",
+      "description": "Per-item verification breakdown linking checklist items or required checks to verified evidence/receipt refs.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "evidenceRefs"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["pass", "fail", "blocked", "missing"] },
+          "evidenceRefs": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "attestationSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["claimedCount", "verifiedCount", "verifiedReceiptIds", "trustedStoresChecked"],
+      "properties": {
+        "claimedCount": { "type": "integer", "minimum": 0 },
+        "verifiedCount": { "type": "integer", "minimum": 0 },
+        "verifiedReceiptIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^rcpt_[a-zA-Z0-9_-]{6,64}$"
+          }
+        },
+        "trustedStoresChecked": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "nextAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "hint"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "dispatch",
+            "reject-in-place",
+            "fix-and-retry",
+            "escalate-to-user",
+            "run-docsync",
+            "deliver",
+            "none"
+          ]
+        },
+        "hint": { "type": "string", "minLength": 1 },
+        "command": { "type": "string" }
+      }
+    },
+    "extensions": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "decision": { "const": "allow" } },
+        "required": ["decision"]
+      },
+      "then": {
+        "properties": {
+          "ok": { "const": true },
+          "policyValid": { "const": true },
+          "violations": { "maxItems": 0 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "decision": { "const": "deny" } },
+        "required": ["decision"]
+      },
+      "then": {
+        "properties": {
+          "ok": { "const": false },
+          "policyValid": { "const": false },
+          "violations": { "minItems": 1 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "violationCode": {
+      "type": "string",
+      "enum": [
+        "READ_ONLY_VIOLATION",
+        "SPEC_TAMPERED",
+        "UNTRUSTED_RECEIPT",
+        "RECEIPT_NOT_FOUND",
+        "HASH_MISMATCH",
+        "HASH_POLICY_MISMATCH",
+        "RECEIPT_FAILED_EXIT_CODE",
+        "RECEIPT_COMMAND_MISMATCH",
+        "RECEIPT_DRIVER_NOT_ALLOWED",
+        "RECEIPT_DRIFTED_DURING_EXEC",
+        "RECEIPT_SEMANTIC_ASSERTION_FAILED",
+        "RECEIPT_INTEGRITY_INVALID",
+        "CHALLENGE_MISMATCH",
+        "DUPLICATE_RECEIPT_ID",
+        "MISSING_REQUIRED_ATTESTATION",
+        "MATRIX_FLOOR_VIOLATION",
+        "MATRIX_TAMPERED",
+        "INVALID_BLOCKING_VERDICT",
+        "INCONSISTENT_PASS_VERDICT",
+        "STALE_ROUND_REPORT",
+        "MISSING_ROUND_OR_ATTEMPT",
+        "STALE_VERDICT_CONTAMINATION",
+        "STALE_RESUME_TOKEN",
+        "INVALID_STATE_TRANSITION",
+        "MISSING_CHECKLIST_ITEM",
+        "INVALID_CHECKLIST_STATUS",
+        "INSUFFICIENT_EVIDENCE",
+        "EMPTY_CHECKLIST",
+        "MISSING_SPEC",
+        "UNMODIFIED_SPEC_TEMPLATE",
+        "CONCURRENT_REVIEW_CONFLICT",
+        "REVIEW_ROUND_LIMIT",
+        "UNVERIFIED_CHANGES",
+        "DOC_SYNC_NOT_RECORDED",
+        "DOC_MAJOR_REWRITE_BLOCKED",
+        "BROKEN_DOC_LINKS",
+        "WORKSPACE_HEALTH_VIOLATION",
+        "PROCESS_SCAN_UNAVAILABLE",
+        "SLOT_QUARANTINED",
+        "MODEL_ROUTE_UNRESOLVED",
+        "SCHEMA_VALIDATION_FAILED",
+        "ISOLATION_POLICY_VIOLATION",
+        "CUSTOM_POLICY_VIOLATION"
+      ]
+    },
+    "violation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "severity", "ruleId", "layer", "message"],
+      "properties": {
+        "code": { "$ref": "#/$defs/violationCode" },
+        "severity": {
+          "type": "string",
+          "enum": ["blocking", "fatal"]
+        },
+        "ruleId": {
+          "type": "string",
+          "minLength": 2,
+          "description": "Dot-separated policy rule identifier."
+        },
+        "layer": {
+          "type": "string",
+          "enum": [
+            "core",
+            "project-profile",
+            "attestation-store",
+            "docsync-adapter",
+            "host-adapter"
+          ]
+        },
+        "message": { "type": "string", "minLength": 4 },
+        "remediation": { "type": "string" },
+        "details": { "type": "object" }
+      }
+    },
+    "warning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "ruleId", "layer", "message"],
+      "properties": {
+        "code": { "type": "string", "minLength": 2 },
+        "ruleId": { "type": "string", "minLength": 2 },
+        "layer": {
+          "type": "string",
+          "enum": [
+            "core",
+            "project-profile",
+            "attestation-store",
+            "docsync-adapter",
+            "host-adapter"
+          ]
+        },
+        "message": { "type": "string", "minLength": 4 },
+        "details": { "type": "object" }
+      }
+    }
+  }
+}

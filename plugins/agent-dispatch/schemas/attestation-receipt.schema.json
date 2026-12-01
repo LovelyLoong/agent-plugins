@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-wf.local/schemas/v1/attestation-receipt.schema.json",
+  "title": "Universal Tamper-Resistant Attestation Receipt",
+  "description": "Tool-agnostic execution receipt written to a trusted external store (outside the Git working tree) by attest-run or any compliant external verification pool/MCP server. Core Gate validates receipts strictly via this schema, workspaceSnapshot.hashPolicyDigest, and the project's pinned recipe catalog.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "receiptId",
+    "timestamp",
+    "repo",
+    "workspaceSnapshot",
+    "executor",
+    "invocation",
+    "outcome"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "description": "Pinned attestation receipt schema version."
+    },
+    "receiptId": {
+      "type": "string",
+      "pattern": "^rcpt_[a-zA-Z0-9_-]{6,64}$",
+      "description": "Globally unique receipt identifier cited by verification reports."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601 timestamp recorded when execution completed (equals finishedAt)."
+    },
+    "startedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601 timestamp when execution began."
+    },
+    "finishedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601 timestamp when execution ended."
+    },
+    "correlation": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Workflow challenge binding echoed by the runner to prevent cross-round receipt replay.",
+      "properties": {
+        "slug": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,96}$" },
+        "attemptId": { "type": "string", "pattern": "^att_[a-zA-Z0-9_-]{6,64}$" },
+        "actionId": { "type": "string", "pattern": "^act_[a-zA-Z0-9_-]{6,64}$" },
+        "challengeId": { "type": "string", "pattern": "^chg_[a-zA-Z0-9_-]{6,64}$" },
+        "checkDefinitionDigest": { "$ref": "#/$defs/sha256Digest" },
+        "jobId": { "type": "string", "minLength": 4 }
+      }
+    },
+    "repo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mainRepoRoot", "repoKey", "executedPath", "syncedFrom", "headCommit"],
+      "properties": {
+        "mainRepoRoot": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Normalized forward-slash path of the primary Git repository root."
+        },
+        "repoKey": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+-[0-9a-f]{8}$",
+          "description": "Stable slug + 8-hex-char hash identifying the repository in external receipt stores."
+        },
+        "executedPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact checkout or worktree slot path where the verification command executed."
+        },
+        "syncedFrom": {
+          "type": ["string", "null"],
+          "description": "Origin workspace path if uncommitted edits were mirrored into an isolated slot; null when executed in-place."
+        },
+        "headCommit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$",
+          "description": "Git HEAD commit SHA present in executedPath."
+        }
+      }
+    },
+    "workspaceSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hashSpecVersion",
+        "hashPolicyDigest",
+        "preExecCodeHash",
+        "postExecCodeHash",
+        "sourceCodeHash",
+        "drifted"
+      ],
+      "properties": {
+        "hashSpecVersion": {
+          "const": "ws-hash/v1",
+          "description": "Canonical workspace hashing specification (HEAD + codepoint-sorted entries, CRLF->LF text, byte-exact binary)."
+        },
+        "hashPolicyDigest": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "Canonical SHA-256 of the exact ignorePaths & crlfTolerantPaths policy used when hashing executedPath. Verified by Core Gate against profile.codeHashPolicyDigest to prevent cross-package hash-policy spoofing or drift."
+        },
+        "preExecCodeHash": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "Workspace codeHash measured on executedPath immediately before running the command."
+        },
+        "postExecCodeHash": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "Workspace codeHash measured on executedPath immediately after command completion."
+        },
+        "sourceCodeHash": {
+          "type": "string",
+          "pattern": "^(drifted:)?sha256:[0-9a-f]{64}$",
+          "description": "Equals preExecCodeHash when drifted=false; prefixed with 'drifted:' when files mutated mid-execution."
+        },
+        "drifted": {
+          "type": "boolean",
+          "description": "True if preExecCodeHash !== postExecCodeHash."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "drifted": { "const": false } },
+            "required": ["drifted"]
+          },
+          "then": {
+            "properties": {
+              "sourceCodeHash": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "drifted": { "const": true } },
+            "required": ["drifted"]
+          },
+          "then": {
+            "properties": {
+              "sourceCodeHash": {
+                "type": "string",
+                "pattern": "^drifted:sha256:[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "executor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["toolId", "toolVersion", "sessionId"],
+      "properties": {
+        "toolId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+          "description": "Trusted verifier tool identifier matched against project recipe catalog."
+        },
+        "toolVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "driverId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+          "description": "Underlying backend driver identifier (e.g., 'exec-file', 'batch-execute', 'mock')."
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Actor/session ID that requested execution."
+        },
+        "slotId": {
+          "type": "string",
+          "description": "Optional pool slot ID (e.g., 'wt1', 'main', 'local')."
+        },
+        "leaseId": {
+          "type": "string",
+          "description": "Optional concurrency lease token."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["headless", "gui", "cli", "container"]
+        },
+        "hostPid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "workerPid": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        }
+      }
+    },
+    "invocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executable", "argv", "command", "commandSha256", "workingDir"],
+      "description": "Immutable record of what actually executed (not merely what an agent claimed).",
+      "properties": {
+        "checkId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+          "description": "Declared recipe/check ID executed (cross-verified against recipeDigest/executable/argv/operation by Core Gate)."
+        },
+        "operation": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Driver-agnostic semantic operation for pool/MCP runners (e.g., 'compile', 'test_editmode', 'playmode_enter')."
+        },
+        "params": {
+          "type": "object",
+          "description": "Allowlisted structured parameters passed to a driver operation or CLI recipe."
+        },
+        "executable": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Resolved executable basename or canonical identifier (e.g., 'node', 'pytest', 'cargo')."
+        },
+        "argv": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Exact argument vector passed without shell interpolation."
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canonical human-readable command string."
+        },
+        "commandSha256": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "SHA-256 over canonical JSON of { operation, executable, argv, workingDir }."
+        },
+        "recipeDigest": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "SHA-256 of the pinned recipe object executed (when invoked via --recipe)."
+        },
+        "workingDir": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Normalized working directory relative to executedPath ('.' for root)."
+        },
+        "shellWrapped": {
+          "type": "boolean",
+          "default": false,
+          "description": "True if invoked via a shell. Required recipes reject shellWrapped=true."
+        }
+      }
+    },
+    "outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "exitCode", "durationMs", "outputSnippet"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["pass", "fail", "error", "timeout", "aborted"]
+        },
+        "exitCode": {
+          "type": "integer"
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "passed": { "type": "integer", "minimum": 0 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "skipped": { "type": "integer", "minimum": 0 },
+            "executed": { "type": "integer", "minimum": 0 },
+            "errors": { "type": "integer", "minimum": 0 },
+            "warnings": { "type": "integer", "minimum": 0 },
+            "assembliesCompiled": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "semantic": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["parserId", "parserVersion", "assertionsPassed"],
+          "description": "Structured verdict from a versioned result parser catching 'exit=0 with 0 tests' or wrong build target.",
+          "properties": {
+            "parserId": { "type": "string", "minLength": 1 },
+            "parserVersion": { "type": "string", "minLength": 1 },
+            "assertionsPassed": { "type": "boolean" },
+            "actualTarget": { "type": "string" },
+            "failureReasons": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "artifactRefs": {
+          "type": "array",
+          "description": "Persisted raw logs/reports/screenshots produced by the runner.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "path", "sha256"],
+            "properties": {
+              "kind": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "minLength": 1 },
+              "sha256": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        },
+        "outputSnippet": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Bounded excerpt of stdout/stderr for quick human audit."
+        },
+        "fullLogPath": {
+          "type": "string",
+          "description": "Optional path inside external store containing complete raw logs."
+        },
+        "outputSha256": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "Optional SHA-256 of complete raw stdout+stderr."
+        }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["storeId", "recordSha256", "prevRecordSha256"],
+      "description": "Tamper-evident hash-chain metadata written by the external receipt store. Phase 1 uses external store isolation + SHA-256 chain; optional HMAC/asymmetric signing is reserved for Phase 2 isolated service/CI identities.",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical external store identifier."
+        },
+        "recordSha256": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "SHA-256 of canonicalized receipt JSON excluding the integrity object."
+        },
+        "prevRecordSha256": {
+          "type": ["string", "null"],
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Hash-chain pointer to previous JSONL entry in the external store (null for genesis record)."
+        },
+        "hmacAlgorithm": {
+          "type": "string",
+          "enum": ["hmac-sha256"]
+        },
+        "hmac": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "description": "Tool/driver-specific metadata kept out of universal top-level fields."
+    }
+  },
+  "$defs": {
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  }
+}

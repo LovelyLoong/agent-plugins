@@ -1,0 +1,59 @@
+{
+  "schemaVersion": "1.0.0",
+  "enabled": false,
+  "enforcement": "off",
+  "scope": {
+    "mode": "all",
+    "includeRepos": [],
+    "excludeRepos": []
+  },
+  "vendor": {
+    "requireCrossVendor": true,
+    "sameVendorPolicy": "fresh-context",
+    "preferredReviewersByHostVendor": {
+      "anthropic": [
+        "openai",
+        "google"
+      ],
+      "openai": [
+        "anthropic",
+        "google"
+      ],
+      "google": [
+        "openai",
+        "anthropic"
+      ]
+    }
+  },
+  "trigger": {
+    "minChangedLines": 10,
+    "ignoreGlobs": [
+      "**/*.md",
+      "**/*.txt",
+      "**/*.lock",
+      "**/package-lock.json",
+      "**/yarn.lock",
+      "**/pnpm-lock.yaml",
+      ".agents/**",
+      "docs/**"
+    ],
+    "adaptiveEffort": {
+      "smallMaxLines": 40,
+      "mediumMaxLines": 200,
+      "criticalGlobs": [
+        "**/auth/**",
+        "**/security/**",
+        "**/payment/**",
+        "**/billing/**",
+        "**/core/**",
+        "**/state-machine*",
+        "**/migrations/**"
+      ]
+    }
+  },
+  "gate": {
+    "blockOn": "unreviewed",
+    "maxBlocksPerTurn": 1,
+    "receiptTtlMinutes": 60
+  }
+}

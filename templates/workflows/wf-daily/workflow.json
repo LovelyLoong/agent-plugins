@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "wf-daily",
+  "mode": "task",
+  "name": "Daily Attested Engineering Workflow",
+  "summary": "End-to-end task workflow combining dynamic acceptance checklist (spec.md), implementation, independent cross-vendor blind review with attested receipts, phase-end doc sync, and read-only completion gate.",
+  "status": "active",
+  "guidePath": ".agent-wf/workflows/wf-daily/WORKFLOW.md",
+  "triggers": [
+    "Feature implementation and non-trivial bug fixes",
+    "Refactors requiring attested build/test verification and independent blind review"
+  ],
+  "defaultRole": "reviewer",
+  "defaultLevel": null,
+  "defaultProfile": null,
+  "reviewPolicy": "required",
+  "conditionalReviewGlobs": [],
+  "requiredChecks": [],
+  "specTemplatePath": ".agent-wf/workflows/wf-daily/templates/spec.md",
+  "docSyncRequired": true
+}

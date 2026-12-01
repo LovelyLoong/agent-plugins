@@ -1,0 +1,20 @@
+{
+  "name": "agent-dispatch",
+  "displayName": "Agent Dispatch (Cross-Model MCP & Guard Workflows)",
+  "description": "Zero-dependency universal cross-model dispatch MCP server, 3-tier model router, and opt-in cross-vendor blind-review guard workflows for Claude Code, Codex CLI, Antigravity, and Gemini CLI.",
+  "version": "1.0.0",
+  "author": {
+    "name": "LovelyLoong",
+    "url": "https://github.com/LovelyLoong"
+  },
+  "homepage": "https://github.com/LovelyLoong/agent-plugins",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LovelyLoong/agent-plugins.git"
+  },
+  "suggestedPrompts": [
+    "List available local model CLIs and routing recommendations via agent-dispatch-mcp",
+    "Run a read-only cross-vendor blind review on my current git diff",
+    "Inspect or update my cross-review guard workflow policy"
+  ]
+}

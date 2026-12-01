@@ -1,0 +1,114 @@
+{
+  "schemaVersion": "1.0.0",
+  "_comment": "Multi-CLI routing template for ~/.config/agent-wf/models.json (or $AGENT_WF_HOME/models.json). Human-edited only; runtime never mutates this file. Machine-managed cooldowns live separately in runtime-quota.json. Never place API keys or tokens here.",
+  "providers": {
+    "codex": {
+      "enabled": true
+    },
+    "claude": {
+      "enabled": true
+    },
+    "antigravity": {
+      "enabled": true
+    },
+    "gemini": {
+      "enabled": true
+    }
+  },
+  "roles": {
+    "reviewer": {
+      "primary": {
+        "provider": "codex",
+        "model": "gpt-5.4",
+        "options": {
+          "reasoningEffort": "high"
+        }
+      },
+      "profiles": {
+        "critical": {
+          "description": "High-risk core modules (auth, security, payments, concurrency, state machines)",
+          "primary": {
+            "provider": "codex",
+            "model": "gpt-5.4",
+            "options": {
+              "reasoningEffort": "xhigh"
+            }
+          },
+          "fallbacks": [
+            {
+              "provider": "claude",
+              "model": "claude-opus-4-6",
+              "options": {
+                "effort": "high"
+              },
+              "fallbackReason": "Cross-vendor Anthropic fallback for critical reviews"
+            }
+          ]
+        }
+      },
+      "fallbacks": [
+        {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "options": {
+            "effort": "high"
+          },
+          "fallbackReason": "Cross-vendor Anthropic fallback when Codex CLI is unavailable or in cooldown"
+        },
+        {
+          "provider": "antigravity",
+          "model": "gemini-2.5-pro",
+          "options": {},
+          "fallbackReason": "Google fallback via Antigravity CLI"
+        },
+        {
+          "provider": "gemini",
+          "model": "gemini-2.5-pro",
+          "options": {},
+          "fallbackReason": "Google fallback via Gemini CLI"
+        }
+      ]
+    },
+    "implementer": {
+      "primary": {
+        "provider": "claude",
+        "model": "claude-sonnet-4-6",
+        "options": {}
+      },
+      "fallbacks": [
+        {
+          "provider": "codex",
+          "model": "gpt-5.4",
+          "options": {
+            "reasoningEffort": "medium"
+          }
+        },
+        {
+          "provider": "antigravity",
+          "model": "gemini-2.5-pro",
+          "options": {}
+        }
+      ]
+    }
+  },
+  "tierDefaults": {
+    "deep-reasoning": {
+      "provider": "codex",
+      "model": "gpt-5.4",
+      "options": {
+        "reasoningEffort": "high"
+      }
+    },
+    "balanced": {
+      "provider": "claude",
+      "model": "claude-sonnet-4-6",
+      "options": {}
+    },
+    "fast": {
+      "provider": "gemini",
+      "model": "gemini-2.5-flash",
+      "options": {}
+    }
+  },
+  "projectOverrides": {}
+}

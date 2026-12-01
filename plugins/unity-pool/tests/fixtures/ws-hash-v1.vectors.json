@@ -1,0 +1,286 @@
+{
+  "schemaVersion": "1.0.0",
+  "hashSpecVersion": "ws-hash/v1",
+  "description": "Canonical golden test vectors for ws-hash/v1 and hashPolicyDigest canonicalization. Both plugins/agent-dispatch/core/workspace-hash.mjs and plugins/unity-pool/broker/workspace-hash.mjs MUST match these exact SHA-256 outputs bit-for-bit. Run generate-vectors.mjs to compute/verify all SHA-256 values via node:crypto.",
+  "policyDigestVectors": [
+    {
+      "id": "policy-key-order-and-dedup-parity",
+      "description": "Two semantically identical hash policies with different object key orders, unsorted arrays, duplicate paths, and Windows backslashes must yield identical canonical JSON and identical hashPolicyDigest.",
+      "policyA": {
+        "ignorePaths": [
+          "docs/wiki/",
+          ".agents/workspace/",
+          "AGENTS.md",
+          "docs/wiki/"
+        ],
+        "crlfTolerantPaths": [
+          "ProjectSettings\\ShaderGraphSettings.asset",
+          "ProjectSettings/ProjectSettings.asset"
+        ]
+      },
+      "policyB": {
+        "crlfTolerantPaths": [
+          "ProjectSettings/ProjectSettings.asset",
+          "ProjectSettings/ShaderGraphSettings.asset",
+          "ProjectSettings/ProjectSettings.asset"
+        ],
+        "ignorePaths": [
+          ".agents/workspace/",
+          "AGENTS.md",
+          "docs/wiki/"
+        ]
+      },
+      "expectedCanonicalJson": "{\"crlfTolerantPaths\":[\"ProjectSettings/ProjectSettings.asset\",\"ProjectSettings/ShaderGraphSettings.asset\"],\"ignorePaths\":[\".agents/workspace/\",\"AGENTS.md\",\"docs/wiki/\"]}",
+      "expectedHashPolicyDigest": "sha256:a01a623af15ca9cbd2e81aa612d7575fbd0802bb0fadd77d721f9753cd763f6b"
+    },
+    {
+      "id": "policy-empty-default",
+      "description": "Empty policy produces deterministic canonical digest distinct from non-empty policies.",
+      "policy": {
+        "ignorePaths": [],
+        "crlfTolerantPaths": []
+      },
+      "expectedCanonicalJson": "{\"crlfTolerantPaths\":[],\"ignorePaths\":[]}",
+      "expectedHashPolicyDigest": "sha256:fa096faecb17282f762ee8623e51c1569510ca442674343c0743e0cb357f5ffe"
+    }
+  ],
+  "workspaceHashVectors": [
+    {
+      "id": "text-crlf-vs-lf-parity",
+      "description": "Text files differing solely by CRLF (0x0D 0x0A) vs LF (0x0A) produce identical file and workspace hashes.",
+      "headCommit": "1111111111111111111111111111111111111111",
+      "policy": {
+        "ignorePaths": [],
+        "crlfTolerantPaths": []
+      },
+      "entriesA": [
+        {
+          "kind": "file",
+          "rel": "src/app.mjs",
+          "encoding": "utf8",
+          "content": "export const x = 1;\nexport const y = 2;\n"
+        }
+      ],
+      "entriesB": [
+        {
+          "kind": "file",
+          "rel": "src/app.mjs",
+          "encoding": "utf8",
+          "content": "export const x = 1;\r\nexport const y = 2;\r\n"
+        }
+      ],
+      "expectedSameHash": true,
+      "expectedHash": "sha256:9af7f6f57ea864204a35fcbddc3f3da50d495f38aec4ae3e0fd5ea98e9c059de",
+      "expectedHashPolicyDigest": "sha256:fa096faecb17282f762ee8623e51c1569510ca442674343c0743e0cb357f5ffe"
+    },
+    {
+      "id": "binary-nul-byte-exactness",
+      "description": "Files with a 0x00 byte in the first 8192 bytes are treated as binary and hashed byte-exact (0x0D 0x0A is NOT stripped).",
+      "headCommit": "2222222222222222222222222222222222222222",
+      "policy": {
+        "ignorePaths": [],
+        "crlfTolerantPaths": []
+      },
+      "entriesWithCrlf": [
+        {
+          "kind": "file",
+          "rel": "data/blob.bin",
+          "encoding": "base64",
+          "content": "AA0KAQ=="
+        }
+      ],
+      "entriesWithLf": [
+        {
+          "kind": "file",
+          "rel": "data/blob.bin",
+          "encoding": "base64",
+          "content": "AAoB"
+        }
+      ],
+      "expectedSameHash": false,
+      "expectedHashWithCrlf": "sha256:f2ad8b6d39df9544a0b93f4550a06bfecbf31ef3a4946765c65d20216a02b0f7",
+      "expectedHashWithLf": "sha256:04f5e20a9240da288e4b432421decaab708b3a44b183676d290072bf458fad0c",
+      "expectedHashPolicyDigest": "sha256:fa096faecb17282f762ee8623e51c1569510ca442674343c0743e0cb357f5ffe"
+    },
+    {
+      "id": "unicode-codepoint-sort-order",
+      "description": "Entries MUST be sorted by true Unicode scalar code point (codePointAt, NOT UTF-16 '<' and NOT localeCompare). Proves A_file (65) < Z_file (90) < _under (95) < a_file (97) < u_\\uE000 (0xE000) < u_\\u{10000} (0x10000, surrogate pair \\uD800\\uDC00) < z_file (122).",
+      "headCommit": "3333333333333333333333333333333333333333",
+      "policy": {
+        "ignorePaths": [],
+        "crlfTolerantPaths": []
+      },
+      "entries": [
+        {
+          "kind": "file",
+          "rel": "z_file.txt",
+          "encoding": "utf8",
+          "content": "z\n"
+        },
+        {
+          "kind": "file",
+          "rel": "u_𐀀.txt",
+          "encoding": "utf8",
+          "content": "astral\n"
+        },
+        {
+          "kind": "file",
+          "rel": "a_file.txt",
+          "encoding": "utf8",
+          "content": "a\n"
+        },
+        {
+          "kind": "file",
+          "rel": "u_.txt",
+          "encoding": "utf8",
+          "content": "bmp-pua\n"
+        },
+        {
+          "kind": "file",
+          "rel": "_under.txt",
+          "encoding": "utf8",
+          "content": "_\n"
+        },
+        {
+          "kind": "file",
+          "rel": "Z_file.txt",
+          "encoding": "utf8",
+          "content": "Z\n"
+        },
+        {
+          "kind": "file",
+          "rel": "A_file.txt",
+          "encoding": "utf8",
+          "content": "A\n"
+        }
+      ],
+      "expectedSortedOrder": [
+        "A_file.txt",
+        "Z_file.txt",
+        "_under.txt",
+        "a_file.txt",
+        "u_.txt",
+        "u_𐀀.txt",
+        "z_file.txt"
+      ],
+      "expectedHash": "sha256:371d85a7550766c03c8d87da262fa65a886adb2a1f8067a685c41a36cba9ff76",
+      "expectedHashPolicyDigest": "sha256:fa096faecb17282f762ee8623e51c1569510ca442674343c0743e0cb357f5ffe"
+    },
+    {
+      "id": "dual-codeHash-vs-worktreeHash",
+      "description": "codeHash ignores scratch + docScope + sideEffects (so Phase-End DocSync edits to README.md or docs/wiki/ do NOT drift codeHash). worktreeHash includes docs and ignores ONLY allowedWritePaths + sideEffects (so Reviewer mutating README.md triggers READ_ONLY_VIOLATION).",
+      "headCommit": "4444444444444444444444444444444444444444",
+      "codeHashPolicy": {
+        "ignorePaths": [
+          ".agents/workspace/",
+          "README.md",
+          "docs/wiki/",
+          "vendor/platform.txt"
+        ],
+        "crlfTolerantPaths": []
+      },
+      "worktreeHashPolicy": {
+        "ignorePaths": [
+          ".agents/workspace/task-1/review.json",
+          "vendor/platform.txt"
+        ],
+        "crlfTolerantPaths": []
+      },
+      "baseEntries": [
+        {
+          "kind": "file",
+          "rel": "src/core.mjs",
+          "encoding": "utf8",
+          "content": "export const ok = true;\n"
+        },
+        {
+          "kind": "file",
+          "rel": "README.md",
+          "encoding": "utf8",
+          "content": "# Readme v1\n"
+        },
+        {
+          "kind": "file",
+          "rel": "docs/wiki/notes.md",
+          "encoding": "utf8",
+          "content": "Note v1\n"
+        },
+        {
+          "kind": "file",
+          "rel": ".agents/workspace/task-1/review.json",
+          "encoding": "utf8",
+          "content": "{\"verdict\":\"PASS\"}\n"
+        },
+        {
+          "kind": "file",
+          "rel": "vendor/platform.txt",
+          "encoding": "utf8",
+          "content": "Android\n"
+        }
+      ],
+      "docMutatedEntries": [
+        {
+          "kind": "file",
+          "rel": "src/core.mjs",
+          "encoding": "utf8",
+          "content": "export const ok = true;\n"
+        },
+        {
+          "kind": "file",
+          "rel": "README.md",
+          "encoding": "utf8",
+          "content": "# Readme TAMPERED\n"
+        },
+        {
+          "kind": "file",
+          "rel": "docs/wiki/notes.md",
+          "encoding": "utf8",
+          "content": "Note v1\n"
+        },
+        {
+          "kind": "file",
+          "rel": ".agents/workspace/task-1/review.json",
+          "encoding": "utf8",
+          "content": "{\"verdict\":\"PASS\"}\n"
+        },
+        {
+          "kind": "file",
+          "rel": "vendor/platform.txt",
+          "encoding": "utf8",
+          "content": "Android\n"
+        }
+      ],
+      "expectedBaseCodeHash": "sha256:0c708db6a9c77ce198baed4776147ed1512c9634db80523b854ed415ea2aa56a",
+      "expectedDocMutatedCodeHash": "sha256:0c708db6a9c77ce198baed4776147ed1512c9634db80523b854ed415ea2aa56a",
+      "expectedCodeHashPolicyDigest": "sha256:e735b3026f135761d8bb4efbca8f4e9ac1904ab2a25a1a936b882adcd8e6e9f7",
+      "expectedCodeHashUnchangedOnDocEdit": true,
+      "expectedBaseWorktreeHash": "sha256:fdf1437a7e72894aafa1165cad0eae978830ddd8d4060b8a5897ed8234dcb69b",
+      "expectedDocMutatedWorktreeHash": "sha256:c328a602a30a30f25457e14cc55972518206956e23e8b819794ebae1d55a816e",
+      "expectedWorktreeHashPolicyDigest": "sha256:a3d900ba3921e9dcd36863958f37b2c94d3f84dd92d4dd3f0577b186f1accfdd",
+      "expectedWorktreeHashChangedOnDocEdit": true
+    },
+    {
+      "id": "rename-and-delete-entries",
+      "description": "Deleted paths emit 'D:<rel>\\n' and existing files emit 'F:<rel>:<fileSha256>\\n' in codepoint-sorted order.",
+      "headCommit": "5555555555555555555555555555555555555555",
+      "policy": {
+        "ignorePaths": [],
+        "crlfTolerantPaths": []
+      },
+      "entries": [
+        {
+          "kind": "delete",
+          "rel": "src/old-name.mjs"
+        },
+        {
+          "kind": "file",
+          "rel": "src/new-name.mjs",
+          "encoding": "utf8",
+          "content": "export const moved = 1;\n"
+        }
+      ],
+      "expectedHash": "sha256:cbeed852be275d3481b06038f8aeea38b746826e4e19145804162895d231eead",
+      "expectedHashPolicyDigest": "sha256:fa096faecb17282f762ee8623e51c1569510ca442674343c0743e0cb357f5ffe"
+    }
+  ]
+}

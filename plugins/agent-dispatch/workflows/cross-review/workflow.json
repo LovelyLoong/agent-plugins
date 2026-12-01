@@ -1,0 +1,72 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "cross-review",
+  "mode": "guard",
+  "name": "Cross-Vendor Blind Review Guard",
+  "summary": "Event-driven Stop / pre-push guard workflow that ensures meaningful code changes receive an independent read-only cross-vendor (or fresh-context) blind review attested by an out-of-repo diffHash receipt.",
+  "status": "active",
+  "events": [
+    "Stop",
+    "pre-push"
+  ],
+  "defaultRole": "reviewer",
+  "defaultConfig": {
+    "schemaVersion": "1.0.0",
+    "enabled": false,
+    "enforcement": "off",
+    "scope": {
+      "mode": "all",
+      "includeRepos": [],
+      "excludeRepos": []
+    },
+    "vendor": {
+      "requireCrossVendor": true,
+      "sameVendorPolicy": "fresh-context",
+      "preferredReviewersByHostVendor": {
+        "anthropic": [
+          "openai",
+          "google"
+        ],
+        "openai": [
+          "anthropic",
+          "google"
+        ],
+        "google": [
+          "openai",
+          "anthropic"
+        ]
+      }
+    },
+    "trigger": {
+      "minChangedLines": 10,
+      "ignoreGlobs": [
+        "**/*.md",
+        "**/*.txt",
+        "**/*.lock",
+        "**/package-lock.json",
+        "**/yarn.lock",
+        "**/pnpm-lock.yaml",
+        ".agents/**",
+        "docs/**"
+      ],
+      "adaptiveEffort": {
+        "smallMaxLines": 40,
+        "mediumMaxLines": 200,
+        "criticalGlobs": [
+          "**/auth/**",
+          "**/security/**",
+          "**/payment/**",
+          "**/billing/**",
+          "**/core/**",
+          "**/state-machine*",
+          "**/migrations/**"
+        ]
+      }
+    },
+    "gate": {
+      "blockOn": "unreviewed",
+      "maxBlocksPerTurn": 1,
+      "receiptTtlMinutes": 60
+    }
+  }
+}

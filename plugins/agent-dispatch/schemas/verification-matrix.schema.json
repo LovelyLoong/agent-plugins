@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-wf.local/schemas/v1/verification-matrix.schema.json",
+  "title": "Path-Based Verification Matrix & Pinned Recipe Catalog",
+  "description": "Project-owned verification rules mapping changed file globs to deterministic floor levels and required checks, paired with an immutable recipeCatalog. Eliminates bypassable commandRegex/argvPrefix patterns by pinning fixed executable+argv (with strictly regex-validated allowlisted named filters) or driver-agnostic semantic operations + semantic assertions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "profileId",
+    "levels",
+    "rules",
+    "recipeCatalog"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "description": "Pinned verification-matrix contract version."
+    },
+    "profileId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+      "description": "Project profile identifier."
+    },
+    "levels": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "rank"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Z0-9][A-Z0-9_-]{1,47}$"
+          },
+          "rank": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "matchGlobs", "minLevel", "requiredChecks", "reviewRequired"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+          },
+          "matchGlobs": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "minLevel": {
+            "type": "string",
+            "pattern": "^[A-Z0-9][A-Z0-9_-]{1,47}$"
+          },
+          "requiredChecks": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+            }
+          },
+          "reviewRequired": { "type": "boolean" },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "recipeCatalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]{1,63}$": { "$ref": "#/$defs/recipe" }
+      },
+      "description": "Map of checkId -> pinned execution recipe. Core Gate rejects any recipe attempting arbitrary trailing positional arguments or unpinned shell execution."
+    }
+  },
+  "$defs": {
+    "namedFilterRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["valuePattern"],
+      "description": "Strict validation rule for an allowlisted named filter (e.g. test name or group filter). Must never permit path traversal or arbitrary external file paths.",
+      "properties": {
+        "flag": {
+          "type": "string",
+          "minLength": 1,
+          "description": "CLI flag prefix for cli-recipe (e.g., '--test-name-pattern')."
+        },
+        "valuePattern": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Anchored regex pattern restricting allowed filter values."
+        },
+        "maxLength": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 128
+        },
+        "forbidPathChars": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true, rejects '/', '\\\\', '..', and ':' in filter values."
+        }
+      }
+    },
+    "semanticAssertions": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Versioned semantic checks evaluated against receipt.outcome.metrics and receipt.outcome.semantic.",
+      "properties": {
+        "parserId": { "type": "string", "minLength": 1 },
+        "requireAssertionsPassed": { "type": "boolean", "default": true },
+        "minTestsExecuted": { "type": "integer", "minimum": 0 },
+        "maxFailed": { "type": "integer", "minimum": 0 },
+        "minAssembliesCompiled": { "type": "integer", "minimum": 0 },
+        "expectedTarget": { "type": "string", "minLength": 1 },
+        "maxErrors": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "recipe": {
+      "type": "object",
+      "required": ["kind", "allowedToolIds"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["cli-recipe", "driver-operation", "composite-all"]
+        },
+        "allowedToolIds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+          }
+        },
+        "description": { "type": "string" },
+        "runnerHint": { "type": "string", "minLength": 1 },
+        "requireChallenge": { "type": "boolean", "default": true },
+        "requireExitZero": { "type": "boolean", "default": true },
+        "semanticAssertions": { "$ref": "#/$defs/semanticAssertions" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "cli-recipe" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["executable", "argv", "workingDir", "allowShellWrapped"],
+            "properties": {
+              "executable": { "type": "string", "minLength": 1 },
+              "argv": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "allowlistedFilters": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/namedFilterRule" }
+              },
+              "workingDir": { "type": "string", "minLength": 1 },
+              "allowShellWrapped": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "driver-operation" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["operation"],
+            "properties": {
+              "operation": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+              },
+              "allowedDrivers": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Allowlist of permitted executor.driverId values for this check; receipts from unlisted drivers fail with RECEIPT_DRIVER_NOT_ALLOWED."
+              },
+              "deniedDrivers": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Explicit denylist of disallowed executor.driverId values (e.g. test-only stub drivers)."
+              },
+              "requiredMode": {
+                "type": "string",
+                "enum": ["headless", "gui", "any"]
+              },
+              "requiredParams": { "type": "object" },
+              "allowlistedParams": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/namedFilterRule" }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "composite-all" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["requiredSubChecks"],
+            "properties": {
+              "requiredSubChecks": {
+                "type": "array",
+                "minItems": 2,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

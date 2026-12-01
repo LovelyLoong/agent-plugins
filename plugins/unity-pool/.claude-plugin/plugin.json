@@ -1,0 +1,13 @@
+{
+  "name": "unity-pool",
+  "version": "1.0.0",
+  "description": "Standalone Unity Editor & UniCLI concurrent lease pool MCP server and CLI scheduler.",
+  "author": {
+    "name": "LovelyLoong",
+    "url": "https://github.com/LovelyLoong"
+  },
+  "homepage": "https://github.com/LovelyLoong/agent-plugins",
+  "repository": "https://github.com/LovelyLoong/agent-plugins",
+  "license": "MIT",
+  "skills": "./skills/"
+}

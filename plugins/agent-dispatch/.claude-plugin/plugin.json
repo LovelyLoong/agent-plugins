@@ -1,0 +1,13 @@
+{
+  "name": "agent-dispatch",
+  "version": "1.0.0",
+  "description": "Universal multi-provider cross-model dispatch MCP server, 3-tier model router, and opt-in cross-vendor blind-review guard workflows.",
+  "author": {
+    "name": "LovelyLoong",
+    "url": "https://github.com/LovelyLoong"
+  },
+  "homepage": "https://github.com/LovelyLoong/agent-plugins",
+  "repository": "https://github.com/LovelyLoong/agent-plugins",
+  "license": "MIT",
+  "skills": "./skills/"
+}

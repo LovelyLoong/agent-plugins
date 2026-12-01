@@ -1,0 +1,20 @@
+{
+  "name": "unity-pool",
+  "displayName": "Unity Pool (Concurrent Unity Editor Lease Broker)",
+  "description": "Standalone zero-dependency MCP server and CLI lease broker for Unity Editor & UniCLI: enforces machine-wide concurrency quotas, background worktree slot isolation, warm-idle eviction, and AttestationReceipt v1.0.0 proofs.",
+  "version": "1.0.0",
+  "author": {
+    "name": "LovelyLoong",
+    "url": "https://github.com/LovelyLoong"
+  },
+  "homepage": "https://github.com/LovelyLoong/agent-plugins",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LovelyLoong/agent-plugins.git"
+  },
+  "suggestedPrompts": [
+    "Check Unity Pool slot status and machine-wide Editor quota",
+    "Submit a headless Unity compile and EditMode test job via unity-pool-mcp",
+    "Run unity-pool doctor to clean orphan lockfiles or quarantined slots"
+  ]
+}
