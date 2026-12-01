@@ -13,7 +13,13 @@ import { BROKER_CODES, PoolBroker } from "../broker/pool-broker.mjs";
 import { resolveUnityProjectSubdir } from "../broker/slots.mjs";
 import { normKey } from "../broker/process-scan.mjs";
 import { MockUnityDriver } from "../drivers/mock-driver.mjs";
-import { UnityCliDriver, discoverUnityCliExe, parseCliEnvelope, parseCompileLog } from "../drivers/unity-cli-driver.mjs";
+import {
+  UnityCliDriver,
+  discoverUnityCliExe,
+  parseCliEnvelope,
+  parseCompileLog,
+  redactEditorSecrets,
+} from "../drivers/unity-cli-driver.mjs";
 import { createDriverByName } from "../drivers/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -152,6 +158,11 @@ test("5. Envelope and compile-log parsing: duplicate diagnostics count once", ()
   assert.equal(parsed.metrics.errors, 1);
   assert.equal(parsed.semantic.assertionsPassed, false);
   assert.equal(parseCompileLog("Exiting batchmode successfully now!\n", 0).semantic.assertionsPassed, true);
+  // The Editor echoes its command line, including the CLI's -accessToken, at the top of the log.
+  const header = "COMMAND LINE ARGUMENTS:\n-batchmode\n-accessToken\nabcDEF123_secret\n-projectPath\nX\n";
+  assert.equal(redactEditorSecrets(header).includes("abcDEF123_secret"), false);
+  assert.match(redactEditorSecrets(header), /-accessToken\n\[redacted\]/);
+  assert.equal(redactEditorSecrets('-accessToken "a b"'), "-accessToken [redacted]");
 });
 
 function withFakeCli(envPatch, fn) {
@@ -186,6 +197,7 @@ test("6. UnityCliDriver headless compile/test through the broker on a subdir pro
     assert.equal(res.driver, "unity-cli");
     assert.equal(res.steps[0].metrics.errors, 0);
     assert.deepEqual(res.steps[1].metrics, { executed: 2, passed: 2, failed: 0, skipped: 0 });
+    assert.equal(JSON.stringify(res.receipts).includes("FAKE_SECRET_TOKEN"), false, "receipts must not carry the Editor access token");
 
     const calls = readRecord(record);
     const runCall = calls.find((c) => c.argv[0] === "run");

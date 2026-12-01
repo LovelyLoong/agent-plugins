@@ -44,7 +44,7 @@ if (cmd === "run") {
   const log =
     mode === "compile-error"
       ? `-batchmode\n-quit\n-projectPath\n${projectPath}\n${errLine}\n${errLine}\n${errLine}\nScripts have compiler errors.\n`
-      : `-batchmode\n-quit\n-projectPath\n${projectPath}\nExiting batchmode successfully now!\n`;
+      : `-batchmode\n-quit\n-projectPath\n${projectPath}\n-accessToken\nFAKE_SECRET_TOKEN\nExiting batchmode successfully now!\n`;
   if (logFile) fs.writeFileSync(logFile, log);
   // Like a first import that generates a settings file the repo does not track yet.
   if (mode === "drift") fs.writeFileSync(path.join(projectPath, "ProjectSettings", "Generated.asset"), "generated\n");

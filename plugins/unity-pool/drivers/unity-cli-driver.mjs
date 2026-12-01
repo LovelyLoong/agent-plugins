@@ -121,6 +121,14 @@ export function parseCompileLog(logText, exitCode, parserId = "unity-cli-compile
   };
 }
 
+/**
+ * The CLI starts the Editor with `-accessToken <token>`, and Unity echoes its command line at the top
+ * of the log. Strip the value before any log text leaves the machine-local log file (results, receipts).
+ */
+export function redactEditorSecrets(text) {
+  return String(text || "").replace(/(-accessToken)(\s+)("[^"]*"|\S+)/gi, "$1$2[redacted]");
+}
+
 function cliErrorText(envelope) {
   const errs = Array.isArray(envelope?.errors) ? envelope.errors : [];
   return errs.map((e) => [e?.code, e?.message].filter(Boolean).join(": ")).join("; ");
@@ -428,8 +436,8 @@ export class UnityCliDriver extends UnityDriverBase {
       executable: path.basename(exe),
       argv,
       command: `unity ${argv.join(" ")}`,
-      stdout: logText ? logText.slice(-4000) : String(res.stdout || "").slice(-4000),
-      stderr: [res.stderr, cliErr].filter(Boolean).join("\n").slice(-4000),
+      stdout: redactEditorSecrets(logText || res.stdout).slice(-4000),
+      stderr: redactEditorSecrets([res.stderr, cliErr].filter(Boolean).join("\n")).slice(-4000),
       durationMs: res.durationMs,
       ...(envelope ? { cliResult: { success: envelope.success, data: envelope.data ?? null, errors: envelope.errors || [] } } : {}),
       ...(metrics ? { metrics } : {}),

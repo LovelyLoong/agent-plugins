@@ -8,6 +8,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { discoverRealUnicliExe, computeUniCliPipe, listActiveUniCliPipes } from "./unicli-driver.mjs";
 import { resolveGitRoots } from "../broker/process-scan.mjs";
+import { resolveUnityProjectSubdir } from "../broker/slots.mjs";
 
 export const EXIT_LEASE_REQUIRED = 73;
 
@@ -76,12 +77,28 @@ export function uninstallShims() {
   return { uninstalled: true, removed };
 }
 
+/**
+ * Unity project folder for the shim's cwd, or null outside a Unity repo. Handles a project in a
+ * repo subfolder; several projects (ambiguous) still count as a Unity repo so leases stay enforced.
+ */
+function resolveShimProjectRoot(roots) {
+  if (!roots.isGitRepo) return null;
+  try {
+    const r = resolveUnityProjectSubdir({ mainRepoRoot: roots.mainRepoRoot, cwdRoot: roots.cwdRoot, hintDir: process.cwd() });
+    if (r.source === "none") return null;
+    return (r.subdir ? path.join(roots.cwdRoot, r.subdir) : roots.cwdRoot).replace(/\\/g, "/");
+  } catch {
+    return roots.cwdRoot;
+  }
+}
+
 export async function runUnicliShim(broker, rawArgs) {
   const actor = resolveShimActor();
   const roots = resolveGitRoots(process.cwd());
   const realUnicli = discoverRealUnicliExe();
+  const projectRoot = resolveShimProjectRoot(roots);
 
-  if (!actor.isAgent || !roots.isGitRepo || !roots.isUnityProject) {
+  if (!actor.isAgent || !projectRoot) {
     if (!realUnicli) throw new Error("Original unicli executable not found.");
     const res = spawnSync(realUnicli, rawArgs, { stdio: "inherit" });
     return { exitCode: res.status ?? 0 };
@@ -96,7 +113,7 @@ export async function runUnicliShim(broker, rawArgs) {
 
   if (sub === "status") {
     const active = broker.findActiveLease(roots.cwdRoot);
-    const targetRoot = active ? active.lease.slotPath : roots.cwdRoot;
+    const targetRoot = active ? active.lease.projectPath || active.lease.slotPath : projectRoot;
     const pipe = computeUniCliPipe(targetRoot);
     if (!listActiveUniCliPipes().has(pipe.toLowerCase())) {
       process.stdout.write(
