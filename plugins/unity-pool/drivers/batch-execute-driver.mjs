@@ -118,6 +118,8 @@ export class BatchExecuteMethodDriver extends UnityDriverBase {
         if (!method) throw new Error("BatchExecuteMethodDriver custom operation requires executeMethod.");
         return [...base, "-nographics", "-quit", "-executeMethod", String(method)];
       }
+      case "build_player_compile":
+        throw new Error(`BatchExecuteMethodDriver has no built-in player build step. Build players with operation 'custom' and params.executeMethod set to a static Editor method that calls BuildPipeline.BuildPlayer and throws when BuildReport.summary.result is not Succeeded (an exception makes the batch Editor exit non-zero).`);
       default:
         throw new Error(
           `BatchExecuteMethodDriver does not support interactive operation '${operation}'. Use a persistent driver (e.g. unicli).`

@@ -23,6 +23,18 @@ const EXIT_CODE_MAP = Object.freeze({
   [BROKER_CODES.PROCESS_SCAN_UNAVAILABLE]: 79,
 });
 
+/** `--step-timeout <seconds>`: per-step execution timeout for steps without their own timeoutMs. */
+export function parseStepTimeoutMs(raw) {
+  if (raw === undefined || raw === null || raw === true) return undefined;
+  const sec = Number(raw);
+  if (!Number.isFinite(sec) || sec < 1) {
+    throw Object.assign(new Error(`--step-timeout must be a number of seconds >= 1 (got ${JSON.stringify(raw)}).`), {
+      code: BROKER_CODES.POLICY_BLOCKED,
+    });
+  }
+  return Math.round(sec * 1000);
+}
+
 function parseArgs(argv) {
   const pos = [];
   const flags = {};
@@ -149,6 +161,7 @@ async function main() {
       const res = await broker.exec({
         repo: flags.repo,
         step: subArgs.join(" "),
+        stepTimeoutMs: parseStepTimeoutMs(flags["step-timeout"]),
         leaseId: flags["lease-id"] || null,
         checkId: flags["check-id"] || null,
         challengeId: flags["challenge-id"] || null,
@@ -175,6 +188,7 @@ async function main() {
         challengeId: flags["challenge-id"] || null,
         hashIgnorePaths: splitCsv(flags["hash-ignore"]),
         crlfTolerantPaths: splitCsv(flags["crlf-tolerant"]),
+        stepTimeoutMs: parseStepTimeoutMs(flags["step-timeout"]),
         steps,
       });
       console.log(JSON.stringify(res, null, 2));
@@ -192,6 +206,7 @@ async function main() {
         challengeId: flags["challenge-id"] || null,
         hashIgnorePaths: splitCsv(flags["hash-ignore"]),
         crlfTolerantPaths: splitCsv(flags["crlf-tolerant"]),
+        stepTimeoutMs: parseStepTimeoutMs(flags["step-timeout"]),
         steps,
       });
       console.log(JSON.stringify(res, null, 2));

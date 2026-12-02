@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { BROKER_CODES, PoolBroker } from "../broker/pool-broker.mjs";
 import { resolveUnityProjectSubdir } from "../broker/slots.mjs";
+import { ensurePoolWorktreeInitialized, syncWorkingTreeToSlot } from "../broker/sync.mjs";
 import { normKey } from "../broker/process-scan.mjs";
 import { MockUnityDriver } from "../drivers/mock-driver.mjs";
 import {
@@ -21,6 +22,8 @@ import {
   redactEditorSecrets,
 } from "../drivers/unity-cli-driver.mjs";
 import { createDriverByName } from "../drivers/index.mjs";
+import { DEFAULT_STEP_TIMEOUT_MS, normalizeStep } from "../drivers/driver-interface.mjs";
+import { parseStepTimeoutMs } from "../cli.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CLI = path.join(__dirname, "fixtures", "fake-unity-cli.mjs");
@@ -127,6 +130,89 @@ test("3. Two Unity projects without a hint are refused instead of guessed; .unit
   const cfgBroker = new PoolBroker({ driver: new MockUnityDriver({ stateBaseDir: cfgState }), stateBaseDir: cfgState });
   const st = await cfgBroker.status({ repo: cfgRepo });
   assert.equal(normKey(st.slots.find((s) => s.slotId === "main").projectPath), normKey(path.join(cfgRepo, "Client")));
+});
+
+test("3b. Background submit keeps the Unity project folder the caller chose (two projects, no config file)", async () => {
+  const { repoDir, stateDir } = createRepo(["Client", "Server"]);
+  const broker = new PoolBroker({
+    driver: new MockUnityDriver({ stateBaseDir: stateDir, simulatedDelayMs: 1 }),
+    driverInitOpts: { stateBaseDir: stateDir, simulatedDelayMs: 1 },
+    stateBaseDir: stateDir,
+    sessionId: "sess-submit-subdir",
+  });
+  const serverDir = path.join(repoDir, "Server");
+  const sub = await broker.submit({ repo: serverDir, slot: "auto", mode: "headless", steps: ["compile"] });
+  assert.equal(sub.ok, true);
+  let st = null;
+  for (let i = 0; i < 300; i++) {
+    st = await broker.jobStatus({ repo: serverDir, jobId: sub.jobId });
+    if (["completed", "failed", "cancelled"].includes(st.status)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  // Before the fix the worker re-resolved the bare repo root and failed with "Found 2 Unity projects".
+  assert.equal(st.status, "completed", JSON.stringify(st.error || st.result));
+  assert.equal(st.result.ok, true);
+  // The mock driver names its endpoint after the opened project folder.
+  assert.match(String(st.result.receipts[0].extensions.mockEndpoint), /-server$/i);
+});
+
+test("3c. Subfolder projects: slot safety checks use the project key, Library warm-copies from <repo>/<project>/Library, and postSyncHook sees the fully synced tree", () => {
+  const { repoDir } = createRepo(["Project"]);
+  const slotPath = `${repoDir}_wt1`;
+  const slotKey = normKey(path.join(slotPath, "Project"));
+  const cfg = { sideEffectRules: [], syncExcludePaths: [], postSyncHook: null, postInitHook: null };
+  const hashPolicy = { ignorePaths: [], crlfTolerantPaths: [] };
+
+  // Library is ignored by Git in real projects; it lives beside the Unity project, not at the repo root.
+  fs.mkdirSync(path.join(repoDir, "Project", "Library"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "Project", "Library", "ArtifactDB"), "cache", "utf8");
+  fs.writeFileSync(path.join(repoDir, ".gitignore"), "Library/\n", "utf8");
+  git(repoDir, "add", ".gitignore");
+  git(repoDir, "commit", "-m", "ignore Library");
+
+  const init = ensurePoolWorktreeInitialized(repoDir, slotPath, cfg, [], { projectSubdir: "Project" });
+  assert.equal(init.created, true);
+  if (process.platform === "win32") {
+    assert.ok(fs.existsSync(path.join(slotPath, "Project", "Library", "ArtifactDB")), "Library must be warm-copied into <slot>/Project");
+  }
+
+  // An Editor that the pool does not manage, running on <slot>/Project, must block the sync.
+  const externalEditor = [{ pid: 4242, projectKey: slotKey, external: true }];
+  assert.throws(
+    () => syncWorkingTreeToSlot(repoDir, slotPath, { state: { managedUnity: {}, taintedSlots: {} }, runningProcs: externalEditor, cfg, hashPolicy, slotKey }),
+    (e) => e.code === "DIRTY_SLOT_PROTECTED"
+  );
+
+  if (process.platform === "win32") {
+    // The hook records which files exist when it runs: the untracked source file must already be there.
+    fs.writeFileSync(path.join(repoDir, "Project", "Assets", "Scripts", "New.cs"), "public class New {}\n", "utf8");
+    const hook = path.join(path.dirname(repoDir), "post-sync.ps1");
+    fs.writeFileSync(
+      hook,
+      "param([string]$Slot)\nTest-Path (Join-Path $Slot 'Project/Assets/Scripts/New.cs') | Out-File -Encoding ascii (Join-Path $Slot '../hook-saw-new-file.txt')\n",
+      "utf8"
+    );
+    syncWorkingTreeToSlot(repoDir, slotPath, {
+      state: { managedUnity: {}, taintedSlots: {} },
+      runningProcs: [],
+      cfg: { ...cfg, postSyncHook: { windowsPowershell: hook, args: ["{{slotPath}}"] } },
+      hashPolicy,
+      slotKey,
+    });
+    const saw = fs.readFileSync(path.join(path.dirname(repoDir), "hook-saw-new-file.txt"), "utf8").trim();
+    assert.equal(saw, "True", "postSyncHook must run after untracked files are copied");
+  }
+});
+
+test("3d. Per-step timeout: string steps honor stepTimeoutMs / --step-timeout; a step's own timeoutMs wins", () => {
+  assert.equal(normalizeStep("Compile").timeoutMs, DEFAULT_STEP_TIMEOUT_MS);
+  assert.equal(normalizeStep("Compile", { defaultTimeoutMs: 3_600_000 }).timeoutMs, 3_600_000);
+  assert.equal(normalizeStep({ operation: "compile" }, { defaultTimeoutMs: 3_600_000 }).timeoutMs, 3_600_000);
+  assert.equal(normalizeStep({ operation: "compile", timeoutMs: 5_000 }, { defaultTimeoutMs: 3_600_000 }).timeoutMs, 5_000);
+  assert.equal(normalizeStep("Compile", { defaultTimeoutMs: undefined }).timeoutMs, DEFAULT_STEP_TIMEOUT_MS);
+  assert.equal(parseStepTimeoutMs("3600"), 3_600_000);
+  assert.equal(parseStepTimeoutMs(undefined), undefined);
+  assert.throws(() => parseStepTimeoutMs("soon"));
 });
 
 test("4. Unity CLI discovery honors UNITY_CLI_EXE and never mistakes an Editor's Unity.exe for the CLI", () => {

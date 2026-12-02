@@ -145,6 +145,10 @@ export class PoolBroker {
     if (!repoCfg.unityVersion) repoCfg.unityVersion = readProjectUnityVersion(mainProjectPath);
     return {
       ...roots,
+      // The directory the caller passed (a Unity project subfolder or a linked worktree). Anything
+      // that re-enters the broker later (background job worker, lease rollback, shutdown cleanup)
+      // must pass this back: the bare main repo root is ambiguous when it holds several projects.
+      repoHint: normSlash(absDir),
       quotaDir,
       dataDir,
       receiptDir,
@@ -650,7 +654,7 @@ export class PoolBroker {
     }
 
     const { slot, lease, reused } = chosenLease;
-    this.ownedLeases.set(lease.leaseId, { repo: ctx.mainRepoRoot, slotId: slot.slotId });
+    this.ownedLeases.set(lease.leaseId, { repo: ctx.repoHint, slotId: slot.slotId });
 
     try {
       if (signal?.aborted) {
@@ -659,7 +663,9 @@ export class PoolBroker {
       const procsNow = await this.driver.discoverProcesses();
       let worktreeInit = { created: false, headSha: null };
       if (slot.kind === "pool-wt") {
-        worktreeInit = ensurePoolWorktreeInitialized(ctx.mainRepoRoot, slot.path, ctx.cfg, procsNow);
+        worktreeInit = ensurePoolWorktreeInitialized(ctx.mainRepoRoot, slot.path, ctx.cfg, procsNow, {
+          projectSubdir: ctx.projectSubdir,
+        });
         if (worktreeInit.created || lease.initializingWorktree) {
           lease.initializingWorktree = false;
           await withStateLockAsync(ctx.dataDir, () => {
@@ -689,6 +695,7 @@ export class PoolBroker {
           hashPolicy,
           freshlyCreated: isFreshAtSrcHead,
           freshHeadSha: isFreshAtSrcHead ? worktreeInit.headSha : null,
+          slotKey: slot.key,
         });
         if (syncInfo.synced) {
           lease.didSync = true;
@@ -892,7 +899,7 @@ export class PoolBroker {
         }
       } else if (!reused) {
         await this.release({
-          repo: ctx.mainRepoRoot,
+          repo: ctx.repoHint,
           slot: slot.slotId,
           leaseId: lease.leaseId,
           stop: Boolean(signal?.aborted),
@@ -1007,7 +1014,8 @@ export class PoolBroker {
             challengeId: opts.challengeId,
             checkDefinitionDigest: opts.checkDefinitionDigest,
             timeoutMs: opts.timeoutMs,
-          }
+          },
+      { defaultTimeoutMs: opts.stepTimeoutMs }
     );
 
     const { slotKey, lease, opId } = await this._beginExecOnLease(ctx, opts.leaseId || null, step.operation);
@@ -1188,6 +1196,7 @@ export class PoolBroker {
         const r = await this.exec({
           repo: opts.repo,
           step: rawStep,
+          stepTimeoutMs: opts.stepTimeoutMs,
           leaseId: lease.leaseId,
           hashIgnorePaths: opts.hashIgnorePaths,
           crlfTolerantPaths: opts.crlfTolerantPaths,
@@ -1604,7 +1613,7 @@ export class PoolBroker {
       jobId,
       jobFile,
       cancelFile,
-      repo: ctx.mainRepoRoot,
+      repo: ctx.repoHint,
       stateBaseDir: this.stateBaseDir,
       receiptBaseDir: this.receiptBaseDir,
       driverName: this.driver.id,
@@ -1613,7 +1622,7 @@ export class PoolBroker {
       globalConfigOverrides: this.globalConfigOverrides,
       sessionId: jobSessionId,
       runOpts: {
-        repo: ctx.mainRepoRoot,
+        repo: ctx.repoHint,
         slot: opts.slot || "auto",
         mode: opts.mode || "headless",
         steps,
@@ -1623,6 +1632,7 @@ export class PoolBroker {
         stopAfter: Boolean(opts.stopAfter),
         keepGoing: Boolean(opts.keepGoing),
         label: opts.label || `job-${jobId}`,
+        stepTimeoutMs: opts.stepTimeoutMs,
         hashIgnorePaths: opts.hashIgnorePaths,
         crlfTolerantPaths: opts.crlfTolerantPaths,
         slug: opts.slug,
@@ -1659,7 +1669,7 @@ export class PoolBroker {
       }
     });
 
-    this.ownedJobs.set(jobId, { repo: ctx.mainRepoRoot, jobId, workerPid: child.pid, sessionId: jobSessionId });
+    this.ownedJobs.set(jobId, { repo: ctx.repoHint, jobId, workerPid: child.pid, sessionId: jobSessionId });
     return { ok: true, jobId, workerPid: child.pid, status: "queued", phase: "queued", submittedAt };
   }
 

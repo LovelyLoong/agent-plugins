@@ -33,7 +33,7 @@ function runConfiguredHook(hookCfg, { mainRepoRoot, slotPath }) {
   }
 }
 
-export function ensurePoolWorktreeInitialized(mainRepoRoot, slotPath, cfg, runningProcs = []) {
+export function ensurePoolWorktreeInitialized(mainRepoRoot, slotPath, cfg, runningProcs = [], { projectSubdir = "" } = {}) {
   let created = false;
   let headSha = null;
   if (!fs.existsSync(path.join(slotPath, ".git"))) {
@@ -46,10 +46,14 @@ export function ensurePoolWorktreeInitialized(mainRepoRoot, slotPath, cfg, runni
     });
     created = true;
 
-    // Optional Library warm-copy on Windows when main Unity is idle
-    const mainBusy = runningProcs.some((p) => p.projectKey === normKey(mainRepoRoot));
-    const mainLib = path.join(mainRepoRoot, "Library");
-    const dstLib = path.join(slotPath, "Library");
+    // Optional Library warm-copy on Windows when main Unity is idle. Library lives next to the
+    // Unity project (which may be a subfolder of the repo), and a running Editor reports that
+    // project folder, not the repo root.
+    const mainProject = projectSubdir ? path.join(mainRepoRoot, projectSubdir) : mainRepoRoot;
+    const slotProject = projectSubdir ? path.join(slotPath, projectSubdir) : slotPath;
+    const mainBusy = runningProcs.some((p) => p.projectKey === normKey(mainProject));
+    const mainLib = path.join(mainProject, "Library");
+    const dstLib = path.join(slotProject, "Library");
     if (!mainBusy && fs.existsSync(mainLib) && !fs.existsSync(dstLib) && process.platform === "win32") {
       spawnSync("robocopy", [mainLib, dstLib, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NP", "/MT:8", "/R:1", "/W:1"], {
         stdio: ["ignore", "pipe", "pipe"],
@@ -98,7 +102,7 @@ export function resetBorrowedSlot(dstSlotPath, mainRepoRoot, cfg) {
 export function syncWorkingTreeToSlot(
   srcRoot,
   dstSlotPath,
-  { state, runningProcs, cfg, hashPolicy, freshlyCreated = false, freshHeadSha = null }
+  { state, runningProcs, cfg, hashPolicy, freshlyCreated = false, freshHeadSha = null, slotKey = null }
 ) {
   if (normKey(srcRoot) === normKey(dstSlotPath)) {
     const snap = computeWorkspaceHash(dstSlotPath, hashPolicy);
@@ -111,7 +115,9 @@ export function syncWorkingTreeToSlot(
     };
   }
 
-  const dstKey = normKey(dstSlotPath);
+  // Slots are keyed by their Unity project folder (what a running Editor reports), which differs
+  // from the worktree root when the project lives in a repo subfolder.
+  const dstKey = slotKey || normKey(dstSlotPath);
   if (freshlyCreated) {
     if (state?.taintedSlots && state.taintedSlots[dstKey]) {
       const reason = `quarantined_slot (${state.taintedSlots[dstKey].reason})`;
@@ -160,8 +166,6 @@ export function syncWorkingTreeToSlot(
       });
     }
 
-    runConfiguredHook(cfg.postSyncHook, { mainRepoRoot: srcRoot, slotPath: dstSlotPath });
-
     const patchBuf = execFileSync("git", ["--no-optional-locks", "-C", srcRoot, "diff", srcHead, "--binary"], {
       maxBuffer: 128 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"],
@@ -202,6 +206,9 @@ export function syncWorkingTreeToSlot(
     if (!se.ok) {
       throw new Error(`side_effect_cleanup_failed: ${se.errors.map((e) => `${e.path}: ${e.error}`).join("; ")}`);
     }
+    // "post sync" means the slot now mirrors the source: committed state, uncommitted diff and
+    // untracked files are all in place (e.g. a hook that copies ignored assets sees the final tree).
+    runConfiguredHook(cfg.postSyncHook, { mainRepoRoot: srcRoot, slotPath: dstSlotPath });
     const snap = computeWorkspaceHash(dstSlotPath, hashPolicy);
     return {
       synced: true,

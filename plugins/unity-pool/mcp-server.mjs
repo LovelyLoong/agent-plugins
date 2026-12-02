@@ -44,6 +44,15 @@ const STEP_SCHEMA = {
   ],
 };
 
+const STEP_TIMEOUT_PROP = {
+  stepTimeoutMs: {
+    type: "integer",
+    minimum: 1000,
+    description:
+      "Execution timeout for each step that does not set its own timeoutMs (default 240000). Raise it for long first imports, builds, or test runs.",
+  },
+};
+
 const HASH_POLICY_PROPS = {
   hashIgnorePaths: {
     type: "array",
@@ -94,6 +103,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         checkId: { type: "string" },
         challengeId: { type: "string" },
         label: { type: "string" },
+        ...STEP_TIMEOUT_PROP,
         ...HASH_POLICY_PROPS,
       },
     },
@@ -195,6 +205,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         checkId: { type: "string" },
         challengeId: { type: "string" },
         label: { type: "string" },
+        ...STEP_TIMEOUT_PROP,
         ...HASH_POLICY_PROPS,
       },
     },

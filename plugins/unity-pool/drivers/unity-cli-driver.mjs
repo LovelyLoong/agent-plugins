@@ -329,6 +329,11 @@ export class UnityCliDriver extends UnityDriverBase {
         if (!method) throw new Error("unity-cli custom operation needs params.command (registered Editor command) or params.executeMethod.");
         return ["run", projectPath, ...common, "--log-file", logPath, "--no-tail", "--", "-nographics", "-executeMethod", String(method)];
       }
+      case "build_player_compile": {
+        const err = new Error(`unity-cli has no built-in player build step. Build players with operation 'custom' and params.executeMethod set to a static Editor method that calls BuildPipeline.BuildPlayer and throws when BuildReport.summary.result is not Succeeded (an exception makes the batch Editor exit non-zero).`);
+        err.code = "POLICY_BLOCKED";
+        throw err;
+      }
       default: {
         const err = new Error(
           `unity-cli headless mode does not support '${operation}'. Play Mode and console operations need mode='gui' with an open Editor.`

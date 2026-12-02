@@ -87,11 +87,20 @@ function parseFlagArgsToParams(args = []) {
   return { params, extraArgs };
 }
 
+/** Per-step execution timeout used when neither the step nor the caller sets one. */
+export const DEFAULT_STEP_TIMEOUT_MS = 240_000;
+
 /**
  * Normalize either a shorthand string ("Compile", "TestRunner.RunEditMode --groupNames Foo")
  * or a structured object ({ operation|action, params, args, checkId, challengeId, timeoutMs }).
+ * `defaultTimeoutMs` applies to string steps and to objects without their own `timeoutMs`
+ * (callers pass it from `stepTimeoutMs` / CLI `--step-timeout`, e.g. for long first imports or builds).
  */
-export function normalizeStep(step) {
+export function normalizeStep(step, { defaultTimeoutMs = DEFAULT_STEP_TIMEOUT_MS } = {}) {
+  const fallbackTimeoutMs =
+    Number.isFinite(Number(defaultTimeoutMs)) && Number(defaultTimeoutMs) >= 1000
+      ? Number(defaultTimeoutMs)
+      : DEFAULT_STEP_TIMEOUT_MS;
   if (step && typeof step === "object" && !Array.isArray(step)) {
     const rawOp = String(step.operation || step.action || "custom").trim();
     const mapped = mapAlias(rawOp);
@@ -106,7 +115,7 @@ export function normalizeStep(step) {
       checkId: step.checkId || null,
       challengeId: step.challengeId || null,
       checkDefinitionDigest: step.checkDefinitionDigest || null,
-      timeoutMs: Number(step.timeoutMs || 240000),
+      timeoutMs: Number(step.timeoutMs || fallbackTimeoutMs),
     };
   }
 
@@ -124,7 +133,7 @@ export function normalizeStep(step) {
     checkId: null,
     challengeId: null,
     checkDefinitionDigest: null,
-    timeoutMs: 240000,
+    timeoutMs: fallbackTimeoutMs,
   };
 }
 
