@@ -7,6 +7,8 @@
  *   - Always spawns with shell: false via buildDirectSpawnSpec (unwraps npm .cmd shims directly to Node).
  *   - Parses init, message, tool_use (omits toolError), tool_result (boolean toolError),
  *     structured error payloads, and result.
+ *   - extraDirs: not supported yet (the extra-directory flag has not been verified against an
+ *     installed Gemini CLI), so calls that need extra directories skip this driver.
  */
 import fs from "node:fs";
 import {
@@ -311,6 +313,7 @@ export const GeminiCliDriver = Object.freeze({
   id: ID,
   supportsProviders: SUPPORTS_PROVIDERS,
   supportsResume: true,
+  supportsExtraDirs: false,
   isTestOnly: false,
   probe,
   buildCommand,

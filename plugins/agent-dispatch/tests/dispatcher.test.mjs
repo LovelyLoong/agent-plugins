@@ -18,6 +18,10 @@
  *  12. 2-phase cancelling lock ownership & runNonce isolation
  *  13. Cumulative wallTimeoutMs exhaustion, replay cooldown skip (skipped_cooldown), and self-heal fallback (phase: "self_heal")
  *  14. CLI strict boolean (--allow-mock=false) & --max-self-heals validation + automated middleware prompt contract & sentinel handoffQuestion
+ *  ...
+ *  18. Long-running standalone calls: heartbeat liveness, shared-write no-fallback-after-run, fallback "none",
+ *      truncated answers, strict parsedOutput, opt-out review receipts, extraDirs, async job defaults
+ *  19. Async jobs outlive the MCP server (stdin EOF and plain process kill); opt-in cancel on exit
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -35,10 +39,12 @@ import { runCli } from "../dispatcher/cli.mjs";
 import {
   cancelDispatch,
   getDispatchStatus,
+  getStandaloneJobStatus,
   loadActiveDispatchAction,
   resumeDispatch,
   runDispatch,
   runStandaloneAsk,
+  submitStandaloneAsk,
 } from "../dispatcher/dispatcher.mjs";
 import {
   DISPATCH_EXIT_CODES,
@@ -46,13 +52,17 @@ import {
   buildDirectSpawnSpec,
   buildReviewReportOutputSchema,
   classifyErrorText,
+  detectTruncatedAnswer,
+  extractAnswerJsonObject,
   extractJsonFromText,
+  findUnclosedCodeFence,
   formatErrorPayload,
   resolveDispatchStoreDir,
   resolveFinalAnswerText,
   unwrapWindowsNpmCmd,
 } from "../dispatcher/driver-interface.mjs";
 import { AGY_READ_ONLY_NOTICE } from "../dispatcher/drivers/agy-cli.mjs";
+import { createMockCliDriver } from "../dispatcher/drivers/mock-cli.mjs";
 import {
   AgyCliDriver,
   ClaudeCliDriver,
@@ -3564,6 +3574,331 @@ test("17. Free-form answers resolve to the plain final text (never the raw event
     assert.equal(onlyEmpty.errorCode, "ALL_TARGETS_EXHAUSTED");
     assert.equal(onlyEmpty.attempts.at(-1).errorClass, ERROR_CLASSES.EMPTY_OUTPUT);
     assert.equal(onlyEmpty.guardReceipt, undefined, "An empty answer must never stamp a review receipt");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  }
+});
+
+test("18. Long-running standalone calls: heartbeat liveness, shared-write no-fallback-after-run, fallback 'none', truncated answers, strict parsedOutput, opt-out review receipts, extraDirs, async job defaults", async () => {
+  // --- Truncation detection -------------------------------------------------------------------
+  assert.deepEqual(detectTruncatedAnswer({ text: "# Plan\n```text\n/goal finish G05 (shared" }), {
+    truncated: true,
+    evidence: "unclosed_code_fence",
+  });
+  assert.deepEqual(detectTruncatedAnswer({ text: "# Plan\n```text\nok\n```\nDone." }), { truncated: false, evidence: null });
+  assert.equal(detectTruncatedAnswer({ text: "Complete.", stopReason: "max_tokens" }).evidence, "provider_max_tokens");
+  assert.equal(detectTruncatedAnswer({ text: "Complete.", stopReason: "end_turn" }).truncated, false);
+  assert.equal(findUnclosedCodeFence("````md\n```js\nx\n```\n````\n"), null, "a longer outer fence may contain shorter ones");
+  assert.equal(findUnclosedCodeFence("~~~\nstill open"), "~~~");
+
+  // --- Strict answer JSON vs lenient receipt extraction -----------------------------------------
+  const planText = '# Plan\n\nExample step:\n```json\n{"script": "Tools/sync.ps1", "args": ["-Slot"]}\n```\n\n## Next\nMore prose.';
+  assert.equal(extractAnswerJsonObject(planText), null, "an example object inside a document is not the answer");
+  assert.ok(extractJsonFromText(planText), "the lenient extractor (used for review receipts) still sees embedded objects");
+  assert.deepEqual(extractAnswerJsonObject('{"verdict":"PASS"}'), { verdict: "PASS" });
+  assert.deepEqual(extractAnswerJsonObject('Reviewed.\n\n```json\n{"verdict":"FAIL"}\n```'), { verdict: "FAIL" });
+
+  // --- extraDirs flag mapping in the real drivers -----------------------------------------------
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "awf-extra-a-"));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "awf-extra-b-"));
+  const ro = { isolation: { mode: "read-only" } };
+  const rw = { isolation: { mode: "shared-write" } };
+  const pairsOf = (args) => args.flatMap((a, i) => (a === "--add-dir" ? [args[i + 1]] : []));
+  const claudeCmd = ClaudeCliDriver.buildCommand({
+    target: { provider: "claude", model: "m" },
+    dispatchAction: rw,
+    promptText: "x",
+    extraDirs: [dirA, dirB],
+    env: {},
+  });
+  assert.deepEqual(pairsOf(claudeCmd.rawArgs), [dirA, dirB]);
+  const agyCmd = AgyCliDriver.buildCommand({
+    target: { provider: "antigravity", model: "m" },
+    dispatchAction: ro,
+    promptText: "x",
+    extraDirs: [dirA],
+    env: {},
+  });
+  assert.deepEqual(pairsOf(agyCmd.args), [dirA]);
+  assert.ok(agyCmd.args.indexOf("--add-dir") < agyCmd.args.indexOf("--print"), "--print <prompt> stays last");
+  const codexRo = CodexCliDriver.buildCommand({ target: { provider: "codex", model: "m" }, dispatchAction: ro, extraDirs: [dirA], env: {} });
+  assert.deepEqual(pairsOf(codexRo.rawArgs), [], "read-only sandbox already reads outside the workspace");
+  const codexRw = CodexCliDriver.buildCommand({ target: { provider: "codex", model: "m" }, dispatchAction: rw, extraDirs: [dirA], env: {} });
+  assert.deepEqual(pairsOf(codexRw.rawArgs), [dirA]);
+  assert.equal(ClaudeCliDriver.supportsExtraDirs, true);
+  assert.equal(AgyCliDriver.supportsExtraDirs, true);
+  assert.equal(CodexCliDriver.supportsExtraDirs, true);
+  assert.equal(GeminiCliDriver.supportsExtraDirs, false);
+
+  // Claude result events carry the stop reason used for truncation detection.
+  const claudeFinal = ClaudeCliDriver.parseStreamLine(
+    JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "partial", stop_reason: "max_tokens" }),
+    {}
+  );
+  assert.equal(claudeFinal[0].stopReason, "max_tokens");
+
+  // --- Antigravity long prompts: "return only JSON" only when a schema is requested --------------
+  const bigPrompt = "x".repeat(15_000);
+  const freeForm = AgyCliDriver.buildCommand({
+    target: { provider: "antigravity", model: "m" },
+    dispatchAction: rw,
+    promptText: bigPrompt,
+    promptFilePath: path.join(dirA, "prompt.md"),
+    env: {},
+  });
+  const freePrompt = freeForm.args[freeForm.args.indexOf("--print") + 1];
+  assert.ok(freePrompt.startsWith("Read and execute the complete instructions in UTF-8 file:"));
+  assert.ok(!/Return ONLY/.test(freePrompt), "free-form answers must not be forced into JSON");
+  const withSchema = AgyCliDriver.buildCommand({
+    target: { provider: "antigravity", model: "m" },
+    dispatchAction: rw,
+    promptText: bigPrompt,
+    promptFilePath: path.join(dirA, "prompt.md"),
+    outputSchemaPath: path.join(dirA, "schema.json"),
+    env: {},
+  });
+  assert.ok(/Return ONLY the final structured JSON/.test(withSchema.args[withSchema.args.indexOf("--print") + 1]));
+
+  // --- End to end through runStandaloneAsk with test drivers ------------------------------------
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awf-long-"));
+  const dispatchDir = path.join(tmp, "dispatches");
+  const env = { ...process.env, AGENT_WF_HOME: path.join(tmp, "home") };
+  const pass = { provider: "mock-b", model: "m-ok", options: { mockScenario: "pass" } };
+  const textAnswer = (model, mockConfig) => ({ provider: "mock-a", model, options: { mockScenario: "text_answer", mockConfig } });
+  try {
+    const repo = setupDispatchRepo(path.join(tmp, "repo"), {
+      routingRoles: {
+        heartbeat: {
+          primary: {
+            provider: "mock-a",
+            model: "m-hb",
+            options: { mockScenario: "heartbeat_then_pass", mockConfig: { durationMs: 2000, tickMs: 100 } },
+          },
+        },
+        stall: {
+          primary: { provider: "mock-a", model: "m-stall", options: { mockScenario: "stall_silent" } },
+          fallbacks: [pass],
+        },
+        crash: {
+          primary: { provider: "mock-a", model: "m-crash", options: { mockScenario: "crash_no_output" } },
+          fallbacks: [pass],
+        },
+        truncated: { primary: textAnswer("m-trunc", { text: "# Plan\n```text\n/goal finish G05 (shared" }), fallbacks: [pass] },
+        maxtokens: { primary: textAnswer("m-max", { text: "Complete sentence.", stopReason: "max_tokens" }) },
+        planning: { primary: textAnswer("m-plan", { text: planText }) },
+        review: { primary: textAnswer("m-review", { text: "No blocking issues.\n\nVerdict: PASS" }) },
+        dirs: {
+          primary: { provider: "nodirs", model: "m-nodirs", options: { mockScenario: "pass" } },
+          fallbacks: [
+            {
+              provider: "mock-b",
+              model: "m-dirs",
+              options: { mockScenario: "text_answer", mockConfig: { text: "Read them.", echoExtraDirs: true } },
+            },
+          ],
+        },
+      },
+    });
+    const ask = (roleId, extra = {}) =>
+      runStandaloneAsk(repo, { prompt: "Task.", roleId, allowTestDrivers: true, dispatchBaseDir: dispatchDir, env, ...extra });
+
+    // A CLI that prints only heartbeat records for longer than the idle window is alive, not stalled.
+    const hb = await ask("heartbeat", { idleTimeoutMs: 700 });
+    assert.equal(hb.ok, true, JSON.stringify(hb));
+    assert.equal(hb.attempts.length, 1);
+
+    // Read-only: a stalled attempt still falls back (unchanged), with a short readable error.
+    const roStall = await ask("stall", { idleTimeoutMs: 700 });
+    assert.equal(roStall.ok, true, JSON.stringify(roStall));
+    assert.equal(roStall.attempts[0].errorClass, ERROR_CLASSES.IDLE_STALL);
+    assert.ok(roStall.attempts[0].error.length < 300, roStall.attempts[0].error);
+    assert.equal(roStall.target.model, "m-ok");
+
+    // Shared-write: an attempt that already ran and failed is terminal; no other model continues.
+    const rwStall = await ask("stall", { idleTimeoutMs: 700, isolationMode: "shared-write" });
+    assert.equal(rwStall.ok, false, JSON.stringify(rwStall));
+    assert.equal(rwStall.errorCode, "ATTEMPT_FAILED");
+    assert.equal(rwStall.status, "failed");
+    assert.equal(rwStall.attempts.length, 1);
+    assert.ok(rwStall.fallbackSkipped);
+    assert.equal(readJsonSafe(path.join(rwStall.jobDir, "job.json")).status, "failed");
+    const rwCrash = await ask("crash", { isolationMode: "shared-write" });
+    assert.equal(rwCrash.errorCode, "ATTEMPT_FAILED");
+    assert.equal(rwCrash.attempts.length, 1);
+
+    // fallback "none" pins the resolved primary target even in read-only mode.
+    const pinned = await ask("crash", { fallback: "none" });
+    assert.equal(pinned.ok, false);
+    assert.equal(pinned.attempts.length, 1);
+    const autoCrash = await ask("crash");
+    assert.equal(autoCrash.ok, true, "fallback 'auto' keeps today's read-only failover");
+    const badFallback = await ask("crash", { fallback: "sometimes" });
+    assert.equal(badFallback.errorCode, "INVALID_OPTION");
+
+    // Truncated answers fail (no fallback, no receipt) and keep the partial text.
+    const trunc = await ask("truncated");
+    assert.equal(trunc.ok, false, JSON.stringify(trunc));
+    assert.equal(trunc.errorCode, "OUTPUT_TRUNCATED");
+    assert.equal(trunc.truncation.evidence, "unclosed_code_fence");
+    assert.ok(trunc.outputText.includes("/goal finish G05"));
+    assert.equal(trunc.attempts.length, 1);
+    assert.equal(trunc.guardReceipt, undefined);
+    const truncJob = readJsonSafe(path.join(trunc.jobDir, "job.json"));
+    assert.equal(truncJob.status, "failed");
+    assert.equal(truncJob.errorCode, "OUTPUT_TRUNCATED");
+    assert.ok(truncJob.outputText.includes("/goal finish G05"));
+    const maxTok = await ask("maxtokens");
+    assert.equal(maxTok.errorCode, "OUTPUT_TRUNCATED");
+    assert.equal(maxTok.truncation.evidence, "provider_max_tokens");
+
+    // Planning answers: no bogus parsedOutput; reviewReceipt=false never stamps a review receipt.
+    const planning = await ask("planning", { reviewReceipt: false });
+    assert.equal(planning.ok, true, JSON.stringify(planning));
+    assert.equal(planning.parsedOutput, undefined);
+    assert.equal(planning.guardReceipt, undefined);
+    // Default behavior is unchanged: a read-only review still stamps a receipt.
+    const review = await ask("review");
+    assert.equal(review.ok, true);
+    assert.ok(review.guardReceipt?.receiptId, JSON.stringify(review));
+    assert.equal(review.guardReceipt.blockingIssuesFound, false);
+
+    // extraDirs: drivers that cannot grant access are skipped; the rest receive normalized paths.
+    const noDirsDriver = {
+      ...createMockCliDriver({ allowTestDrivers: true }),
+      id: "mock-no-extra-dirs",
+      supportsProviders: ["nodirs"],
+      supportsExtraDirs: false,
+    };
+    const dirsRes = await ask("dirs", { extraDirs: [dirA, dirB], extraDrivers: [noDirsDriver] });
+    assert.equal(dirsRes.ok, true, JSON.stringify(dirsRes));
+    assert.equal(dirsRes.attempts[0].errorClass, ERROR_CLASSES.UNSUPPORTED_OPTION);
+    const echoed = JSON.parse(dirsRes.outputText.split("EXTRA_DIRS=")[1]);
+    assert.deepEqual(echoed, [path.resolve(dirA), path.resolve(dirB)]);
+    const badDirs = await ask("dirs", { extraDirs: [path.join(tmp, "does-not-exist")] });
+    assert.equal(badDirs.errorCode, "EXTRA_DIR_INVALID");
+
+    // Async jobs default to long watchdogs (20 min idle, 90 min wall).
+    const sub = submitStandaloneAsk(repo, {
+      prompt: "Plan.",
+      roleId: "planning",
+      allowTestDrivers: true,
+      dispatchBaseDir: dispatchDir,
+      env,
+      reviewReceipt: false,
+    });
+    assert.equal(sub.ok, true, JSON.stringify(sub));
+    const req = readJsonSafe(path.join(sub.jobDir, "req.json"));
+    assert.equal(req.opts.idleTimeoutMs, 1_200_000);
+    assert.equal(req.opts.wallTimeoutMs, 5_400_000);
+    assert.equal(req.opts.reviewReceipt, false);
+    let job = null;
+    for (let i = 0; i < 100; i++) {
+      job = getStandaloneJobStatus(repo, { jobId: sub.jobId, dispatchBaseDir: dispatchDir, env }).job;
+      if (job && !["queued", "running"].includes(job.status)) break;
+      await sleep(100);
+    }
+    assert.equal(job?.status, "completed", JSON.stringify(job));
+  } finally {
+    for (const d of [tmp, dirA, dirB]) fs.rmSync(d, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  }
+});
+
+test("19. Async jobs outlive the MCP server (stdin EOF and plain process kill); AGENT_WF_CANCEL_JOBS_ON_EXIT=1 cancels them", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awf-survive-"));
+  const dispatchDir = path.join(tmp, "dispatches");
+  const baseEnv = { ...process.env, AGENT_WF_HOME: path.join(tmp, "home") };
+  delete baseEnv.AGENT_WF_CANCEL_JOBS_ON_EXIT;
+  const repo = setupDispatchRepo(path.join(tmp, "repo"), {
+    routingRoles: {
+      slow: {
+        primary: {
+          provider: "mock-a",
+          model: "m-slow",
+          options: { mockScenario: "slow_cancel", mockConfig: { durationMs: 2500, tickMs: 100 } },
+        },
+      },
+    },
+  });
+  const mcpScript = path.join(AGENT_WF_ROOT, "dispatcher", "mcp-server.mjs");
+
+  const startServer = (env) => {
+    const child = spawn(process.execPath, [mcpScript, "--allow-mock", "--dispatch-dir", dispatchDir], {
+      cwd: repo,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const pending = new Map();
+    let buf = "";
+    let nextId = 1;
+    child.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          pending.get(msg.id)(msg);
+          pending.delete(msg.id);
+        }
+      }
+    });
+    const rpc = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => reject(new Error(`MCP RPC timeout for ${method}`)), 20000);
+        pending.set(id, (m) => {
+          clearTimeout(timer);
+          resolve(m);
+        });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+    const exited = new Promise((r) => child.once("exit", r));
+    return { child, rpc, exited };
+  };
+
+  const submitSlow = async (rpc) => {
+    await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1.0" } });
+    const res = await rpc("tools/call", {
+      name: "dispatch_submit",
+      arguments: { repo, role: "slow", prompt: "Slow task.", reviewReceipt: false },
+    });
+    assert.equal(res.result.isError, false, JSON.stringify(res));
+    return res.result.structuredContent.jobId;
+  };
+
+  const waitTerminal = async (jobId) => {
+    let job = null;
+    for (let i = 0; i < 150; i++) {
+      job = getStandaloneJobStatus(repo, { jobId, dispatchBaseDir: dispatchDir, env: baseEnv }).job;
+      if (job && !["queued", "running", "cancelling"].includes(job.status)) return job;
+      await sleep(100);
+    }
+    return job;
+  };
+
+  try {
+    // 1. Host closes the session (stdin EOF): the job keeps running and completes.
+    const s1 = startServer(baseEnv);
+    const job1 = await submitSlow(s1.rpc);
+    s1.child.stdin.end();
+    await s1.exited;
+    assert.equal((await waitTerminal(job1))?.status, "completed");
+
+    // 2. Host kills the server process: the detached worker is not part of that kill.
+    const s2 = startServer(baseEnv);
+    const job2 = await submitSlow(s2.rpc);
+    s2.child.kill();
+    await s2.exited;
+    assert.equal((await waitTerminal(job2))?.status, "completed");
+
+    // 3. Opt-in: cancel jobs submitted through this server when it shuts down.
+    const s3 = startServer({ ...baseEnv, AGENT_WF_CANCEL_JOBS_ON_EXIT: "1" });
+    const job3 = await submitSlow(s3.rpc);
+    s3.child.stdin.end();
+    await s3.exited;
+    assert.equal((await waitTerminal(job3))?.status, "cancelled");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }

@@ -8,6 +8,8 @@
  *   - Item errors matching /deprecated/i MUST emit warning (never fatal error).
  *   - Omits toolError on item.started/item.updated; sets boolean toolError only on item.completed.
  *   - Prefers outputFilePath (-o) BOM-stripped JSON, falling back to last final_output stream event.
+ *   - extraDirs: both sandboxes can already read outside the workspace, so read-only runs need no
+ *     flag; workspace-write runs pass `--add-dir <dir>` so the extra directories are writable too.
  */
 import fs from "node:fs";
 import {
@@ -27,6 +29,13 @@ const SUPPORTS_PROVIDERS = Object.freeze(["codex", "openai", "gpt"]);
 function resolveSandboxMode(dispatchAction) {
   const mode = dispatchAction?.isolation?.mode || "read-only";
   return mode === "read-only" ? "read-only" : "workspace-write";
+}
+
+function buildExtraDirArgs(extraDirs, sandboxMode) {
+  if (sandboxMode === "read-only") return [];
+  return (Array.isArray(extraDirs) ? extraDirs : [])
+    .filter((d) => typeof d === "string" && d.trim().length > 0)
+    .flatMap((d) => ["--add-dir", d]);
 }
 
 function readModelOptions(target) {
@@ -65,6 +74,7 @@ function buildCommand({
   promptFilePath: _promptFilePath = null,
   workspaceRoot = process.cwd(),
   persistSession = true,
+  extraDirs = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -84,6 +94,7 @@ function buildCommand({
     ...(serviceTier ? ["-c", `service_tier="${serviceTier}"`] : []),
     ...(outputSchemaPath ? ["--output-schema", outputSchemaPath] : []),
     ...(outputFilePath ? ["-o", outputFilePath] : []),
+    ...buildExtraDirArgs(extraDirs, sandboxMode),
     "-C",
     workspaceRoot,
     "-",
@@ -343,6 +354,7 @@ export const CodexCliDriver = Object.freeze({
   id: ID,
   supportsProviders: SUPPORTS_PROVIDERS,
   supportsResume: true,
+  supportsExtraDirs: true,
   isTestOnly: false,
   probe,
   buildCommand,

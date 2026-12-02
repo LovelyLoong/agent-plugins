@@ -4,6 +4,8 @@
  * Official Claude Code stream-json protocol:
  *   - Initial: `claude -p --output-format stream-json --verbose --permission-mode <plan|acceptEdits> ...` (stdinText)
  *   - Resume:  adds `--resume <sessionId>` (stdinText)
+ *   - extraDirs: each directory is passed as `--add-dir <dir>` (read access in plan mode, read/edit
+ *     access in acceptEdits mode; without it Read/Glob outside the workspace are permission-denied).
  *   - Always spawns with shell: false via buildDirectSpawnSpec (unwraps npm .cmd shims directly to Node).
  *   - Parses system/init, assistant tool_use (omits toolError; AskUserQuestion -> needs_input),
  *     user tool_result (boolean toolError), structured error payloads, and result (preferring structured_output).
@@ -45,6 +47,12 @@ function resolvePermissionMode(target, dispatchAction) {
     return String(explicit).trim();
   }
   return "acceptEdits";
+}
+
+function buildExtraDirArgs(extraDirs) {
+  return (Array.isArray(extraDirs) ? extraDirs : [])
+    .filter((d) => typeof d === "string" && d.trim().length > 0)
+    .flatMap((d) => ["--add-dir", d]);
 }
 
 function resolveEffort(target) {
@@ -94,6 +102,7 @@ function buildCommand({
   promptFilePath: _promptFilePath = null,
   workspaceRoot = process.cwd(),
   persistSession = true,
+  extraDirs = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -113,6 +122,7 @@ function buildCommand({
     ...(target?.model ? ["--model", String(target.model)] : []),
     ...(effort ? ["--effort", String(effort)] : []),
     ...(schemaJsonInline ? ["--json-schema", schemaJsonInline] : []),
+    ...buildExtraDirArgs(extraDirs),
   ];
 
   const spawnSpec = buildDirectSpawnSpec(bin, rawArgs, env);
@@ -136,6 +146,7 @@ function buildResumeCommand({
   outputFilePath: _outputFilePath = null,
   promptFilePath: _promptFilePath = null,
   workspaceRoot = process.cwd(),
+  extraDirs = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -154,6 +165,7 @@ function buildResumeCommand({
     ...(target?.model ? ["--model", String(target.model)] : []),
     ...(effort ? ["--effort", String(effort)] : []),
     ...(schemaJsonInline ? ["--json-schema", schemaJsonInline] : []),
+    ...buildExtraDirArgs(extraDirs),
     "--resume",
     String(sessionId),
   ];
@@ -319,12 +331,13 @@ function parseStreamLine(line, state = {}) {
         ? state.lastAssistantText
         : "";
     const usage = obj.usage || null;
+    const stopReason = typeof obj.stop_reason === "string" ? obj.stop_reason : null;
     if (state && typeof state === "object") {
       state.structuredOutput = structuredOutput;
       state.lastFinalText = text;
       if (usage) state.usage = usage;
     }
-    return [{ kind: "final_output", text, structuredOutput, usage }];
+    return [{ kind: "final_output", text, structuredOutput, usage, stopReason }];
   }
 
   if (obj.type === "error") {
@@ -376,6 +389,7 @@ export const ClaudeCliDriver = Object.freeze({
   id: ID,
   supportsProviders: SUPPORTS_PROVIDERS,
   supportsResume: true,
+  supportsExtraDirs: true,
   isTestOnly: false,
   probe,
   buildCommand,

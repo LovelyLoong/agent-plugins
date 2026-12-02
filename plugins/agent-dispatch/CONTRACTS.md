@@ -230,6 +230,7 @@ export const ProviderDriverContract = {
   id: "string",                                       // unique driver identifier
   supportsProviders: ["string"],                      // neutral provider aliases handled by this driver
   supportsResume: true,                               // whether native conversation/session resume is supported
+  supportsExtraDirs: true,                            // optional; true when buildCommand honors opts.extraDirs (absolute dirs)
   isTestOnly: false,                                  // optional; true drivers are blocked unless allowTestDrivers === true
   probe(env) {},                                      // -> { available: boolean, bin: string | null, errorClass: string | null, reason: string | null }
   buildCommand(opts) {},                              // -> { bin, args, rawArgs?, cwd, env, shell: false, windowsVerbatimArguments?, stdinText?, usesOutputFile? }
@@ -239,6 +240,13 @@ export const ProviderDriverContract = {
 };
 ```
 - **Final answer text**: drivers report the model's final answer as the `text` of their last `final_output` event (plus `structuredOutput` for schema-constrained JSON). Free-form calls (`dispatch_call` / `dispatch_submit` / CLI `ask`) resolve `outputText` with `resolveFinalAnswerText()`: driver output file > `final_output.text` > `structuredOutput` > `extractFinalOutput()` report. Raw stdout (the provider's event stream) is never returned as the answer, and a clean exit with no answer text is a failed attempt (`errorClass: "empty_output"`) that advances to the next fallback target.
+- **Free-form call outcomes** (`runStandaloneAsk` / `submitStandaloneAsk`):
+  1. **Truncation**: `detectTruncatedAnswer()` flags an answer cut off by the output limit (a driver-reported max-token `final_output.stopReason`, or an unclosed Markdown code fence). The call fails terminally with `status: "failed"`, `errorCode: "OUTPUT_TRUNCATED"`, the partial `outputText`, and `truncation.evidence`; no fallback, no receipt.
+  2. **Fallback**: `fallback: "auto"` (default) advances through `fallbackTargets`; `fallback: "none"` tries only the primary. A `shared-write` attempt that spawned and then failed (watchdog, non-zero exit, empty answer) is terminal (`errorCode: "ATTEMPT_FAILED"`, `fallbackSkipped`), because it may have left edits. Provider refusals (`FALLBACK_ERROR_CLASSES`) still advance.
+  3. **`parsedOutput`** is the strict `extractAnswerJsonObject()` result (whole answer or trailing fenced block); cross-review receipts keep the lenient `extractJsonFromText()` so an embedded FAIL verdict still blocks. `reviewReceipt: false` skips the receipt entirely.
+  4. **`extraDirs`**: absolute existing directories passed to drivers that declare `supportsExtraDirs: true`; other drivers are skipped with `errorClass: "unsupported_option"`.
+  5. **Watchdogs**: any stdout line resets the idle timer (provider heartbeats count as activity). Async jobs default to `idleTimeoutMs` 1,200,000 / `wallTimeoutMs` 5,400,000; synchronous calls keep 90,000 / 600,000.
+  6. **Job lifetime**: async workers are detached and are not cancelled when the MCP server exits, unless `AGENT_WF_CANCEL_JOBS_ON_EXIT=1`.
 - **Execution Safety & Reliability Rules**:
   1. **Zero `shell: true`**: All CLI drivers use `buildDirectSpawnSpec()` (`shell: false`; unwrapping Windows npm `.cmd` shims directly to `process.execPath` or isolating fallback batch wrappers via `windowsVerbatimArguments: true`).
   2. **Test Driver Fail-Closed**: Test-only drivers (`isTestOnly: true`) are disabled by default and throw `MOCK_DRIVER_FORBIDDEN` / `TEST_DRIVER_FORBIDDEN` unless explicitly enabled via strict boolean `allowTestDrivers === true` (`--allow-mock` / `--allow-test-drivers`).

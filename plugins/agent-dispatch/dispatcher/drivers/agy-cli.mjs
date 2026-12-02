@@ -7,7 +7,9 @@
  *     (Never combines --mode plan with --disable-slash-commands.)
  *   - Plan-mode prompts are prefixed with AGY_READ_ONLY_NOTICE (shell is denied; use file tools).
  *   - Final answer text is result.response (final_output.text); an empty response fails the attempt.
- *   - Large prompts (>14000 chars) reference promptFilePath when provided.
+ *   - Large prompts (>14000 chars) reference promptFilePath when provided; the "return only JSON"
+ *     instruction is added only when an output schema is requested (free-form answers stay free-form).
+ *   - extraDirs: each directory is passed as `--add-dir <dir>` (adds it to the agent workspace).
  *   - Resume passes --conversation <sessionId>.
  *   - Parses init/step_update/result stream-json events, detecting ask_question / ask_permission
  *     as needs_input, omitting toolError on in-progress steps, formatting structured error payloads,
@@ -70,13 +72,20 @@ export const AGY_READ_ONLY_NOTICE =
   "Work from file paths you can read directly. Always end with a final text answer; if something " +
   "cannot be determined this way, say so explicitly instead of replying with nothing.]";
 
-function resolveEffectivePrompt(promptText, promptFilePath, mode) {
+export function resolveEffectivePrompt(promptText, promptFilePath, mode, { wantsJson = false } = {}) {
   const text = String(promptText ?? "");
   const body =
     text.length > LARGE_PROMPT_THRESHOLD && promptFilePath
-      ? `Read and execute the complete instructions in UTF-8 file: ${promptFilePath}\nReturn ONLY the final structured JSON matching the required schema.`
+      ? `Read and execute the complete instructions in UTF-8 file: ${promptFilePath}` +
+        (wantsJson ? "\nReturn ONLY the final structured JSON matching the required schema." : "")
       : text;
   return mode === "plan" ? `${AGY_READ_ONLY_NOTICE}\n\n${body}` : body;
+}
+
+function buildExtraDirArgs(extraDirs) {
+  return (Array.isArray(extraDirs) ? extraDirs : [])
+    .filter((d) => typeof d === "string" && d.trim().length > 0)
+    .flatMap((d) => ["--add-dir", d]);
 }
 
 function probe(env = process.env) {
@@ -108,6 +117,7 @@ function buildCommand({
   workspaceRoot = process.cwd(),
   persistSession: _persistSession = true,
   wallTimeoutMs = null,
+  extraDirs = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -116,7 +126,9 @@ function buildCommand({
   const effort = resolveEffort(target);
   const modelHasEffortSuffix = hasEffortSuffix(target?.model);
   const timeoutSec = resolveTimeoutSec(target, wallTimeoutMs);
-  const effectivePrompt = resolveEffectivePrompt(promptText, promptFilePath, mode);
+  const effectivePrompt = resolveEffectivePrompt(promptText, promptFilePath, mode, {
+    wantsJson: Boolean(outputSchemaPath),
+  });
 
   const args = [
     ...(mode ? ["--mode", mode] : []),
@@ -125,6 +137,7 @@ function buildCommand({
     "--output-format",
     "stream-json",
     ...(outputSchemaPath ? ["--json-schema", outputSchemaPath] : []),
+    ...buildExtraDirArgs(extraDirs),
     "--print-timeout",
     `${timeoutSec}s`,
     "--print",
@@ -154,6 +167,7 @@ function buildResumeCommand({
   promptFilePath = null,
   workspaceRoot = process.cwd(),
   wallTimeoutMs = null,
+  extraDirs = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -162,7 +176,9 @@ function buildResumeCommand({
   const effort = resolveEffort(target);
   const modelHasEffortSuffix = hasEffortSuffix(target?.model);
   const timeoutSec = resolveTimeoutSec(target, wallTimeoutMs);
-  const effectivePrompt = resolveEffectivePrompt(followUpPrompt, promptFilePath, mode);
+  const effectivePrompt = resolveEffectivePrompt(followUpPrompt, promptFilePath, mode, {
+    wantsJson: Boolean(outputSchemaPath),
+  });
 
   const args = [
     ...(mode ? ["--mode", mode] : []),
@@ -171,6 +187,7 @@ function buildResumeCommand({
     "--output-format",
     "stream-json",
     ...(outputSchemaPath ? ["--json-schema", outputSchemaPath] : []),
+    ...buildExtraDirArgs(extraDirs),
     "--print-timeout",
     `${timeoutSec}s`,
     "--conversation",
@@ -344,6 +361,7 @@ export const AgyCliDriver = Object.freeze({
   id: ID,
   supportsProviders: SUPPORTS_PROVIDERS,
   supportsResume: true,
+  supportsExtraDirs: true,
   isTestOnly: false,
   probe,
   buildCommand,

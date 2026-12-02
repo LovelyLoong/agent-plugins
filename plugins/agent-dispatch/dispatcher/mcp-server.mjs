@@ -14,7 +14,10 @@
  * Guarantees:
  *   - Zero provider/model/project hardcoding; reads live drivers & routing configs dynamically.
  *   - Stdout purity: ONLY newline-delimited JSON-RPC 2.0 frames are written to process.stdout.
- *   - Non-blocking JSON-RPC dispatch + EOF cleanup of owned async jobs.
+ *   - Non-blocking JSON-RPC dispatch. Async jobs run in detached workers and outlive this server:
+ *     closing the host session does not cancel them (results stay readable via dispatch_job_status
+ *     from any later session). Set AGENT_WF_CANCEL_JOBS_ON_EXIT=1 to cancel jobs submitted through
+ *     this server when it shuts down.
  */
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +35,8 @@ import {
   resumeDispatch,
   runDispatch,
   runStandaloneAsk,
+  STANDALONE_CALL_DEFAULTS,
+  STANDALONE_JOB_DEFAULTS,
   submitStandaloneAsk,
 } from "./dispatcher.mjs";
 
@@ -78,9 +83,44 @@ const COMMON_CALL_PROPS = {
     default: "read-only",
     description: "Sandbox isolation mode. Defaults to 'read-only' for safe analysis/review; pass 'shared-write' only for intentional edits.",
   },
-  idleTimeoutMs: { type: "integer", minimum: 5000, default: 90000 },
-  wallTimeoutMs: { type: "integer", minimum: 5000, default: 600000 },
+  idleTimeoutMs: {
+    type: "integer",
+    minimum: 5000,
+    default: STANDALONE_CALL_DEFAULTS.idleTimeoutMs,
+    description: "Abort when the model CLI prints nothing for this long (any output line counts as activity).",
+  },
+  wallTimeoutMs: {
+    type: "integer",
+    minimum: 5000,
+    default: STANDALONE_CALL_DEFAULTS.wallTimeoutMs,
+    description: "Total time budget across all attempts.",
+  },
   maxRepeatedToolErrors: { type: "integer", minimum: 1, default: 4 },
+  extraDirs: {
+    type: "array",
+    items: { type: "string", minLength: 1 },
+    description:
+      "Extra directories outside the repo the model may access (read-only calls: read; shared-write calls: read and edit). Each must exist. Targets whose driver cannot grant directory access are skipped.",
+  },
+  fallback: {
+    type: "string",
+    enum: ["auto", "none"],
+    default: "auto",
+    description:
+      "'auto' tries routed fallback targets when an attempt fails (a shared-write attempt that already ran never falls back). 'none' uses only the resolved primary target, e.g. when the answer must come from that exact model.",
+  },
+  reviewReceipt: {
+    type: "boolean",
+    default: true,
+    description:
+      "Read-only calls on a Git repo stamp a cross-review receipt for the current diff. Pass false for calls that are not code reviews (planning, brainstorming) so they never count as a review.",
+  },
+};
+
+const SUBMIT_CALL_PROPS = {
+  ...COMMON_CALL_PROPS,
+  idleTimeoutMs: { ...COMMON_CALL_PROPS.idleTimeoutMs, default: STANDALONE_JOB_DEFAULTS.idleTimeoutMs },
+  wallTimeoutMs: { ...COMMON_CALL_PROPS.wallTimeoutMs, default: STANDALONE_JOB_DEFAULTS.wallTimeoutMs },
 };
 
 export const TOOL_DEFINITIONS = Object.freeze([
@@ -110,17 +150,18 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "dispatch_submit",
     description:
-      "Launch a non-blocking async cross-model job in a detached worker subprocess so the caller can run multiple models in parallel and poll via dispatch_job_status.",
+      "Launch a non-blocking async cross-model job in a detached worker subprocess so the caller can run multiple models in parallel and poll via dispatch_job_status. Jobs outlive the calling session; defaults allow long high-effort runs (20 min idle, 90 min total).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       anyOf: [{ required: ["prompt"] }, { required: ["promptFile"] }],
-      properties: COMMON_CALL_PROPS,
+      properties: SUBMIT_CALL_PROPS,
     },
   },
   {
     name: "dispatch_job_status",
-    description: "Inspect status, progress events, and final output of an async job started by dispatch_submit.",
+    description:
+      "Inspect status, progress events, and final output of an async job started by dispatch_submit. Terminal statuses: completed, failed (see errorCode; OUTPUT_TRUNCATED keeps the partial outputText), exhausted, cancelled.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -219,7 +260,7 @@ export class AgentDispatchMcpServer {
     this.ownedJobs = new Map(); // jobId -> { repo }
   }
 
-  _buildCallOpts(args = {}) {
+  _buildCallOpts(args = {}, defaults = STANDALONE_CALL_DEFAULTS) {
     return {
       prompt: args.prompt ?? null,
       promptFile: args.promptFile ?? null,
@@ -235,9 +276,12 @@ export class AgentDispatchMcpServer {
       homeDir: this.homeDir,
       providerDriverMap: this.providerDriverMap,
       allowTestDrivers: this.allowTestDrivers,
-      idleTimeoutMs: args.idleTimeoutMs ?? 90_000,
-      wallTimeoutMs: args.wallTimeoutMs ?? 600_000,
+      idleTimeoutMs: args.idleTimeoutMs ?? defaults.idleTimeoutMs,
+      wallTimeoutMs: args.wallTimeoutMs ?? defaults.wallTimeoutMs,
       maxRepeatedToolErrors: args.maxRepeatedToolErrors ?? 4,
+      extraDirs: Array.isArray(args.extraDirs) ? args.extraDirs : [],
+      fallback: typeof args.fallback === "string" ? args.fallback : "auto",
+      reviewReceipt: args.reviewReceipt !== false,
       env: this.env,
     };
   }
@@ -302,7 +346,7 @@ export class AgentDispatchMcpServer {
     }
 
     if (name === "dispatch_submit") {
-      const res = submitStandaloneAsk(repo, this._buildCallOpts(args));
+      const res = submitStandaloneAsk(repo, this._buildCallOpts(args, STANDALONE_JOB_DEFAULTS));
       if (res?.ok && res.jobId) {
         this.ownedJobs.set(res.jobId, { repo });
       }
@@ -443,6 +487,13 @@ export class AgentDispatchMcpServer {
   }
 
   async shutdown() {
+    // Detached jobs are meant to outlive the host session (long model runs must survive a session
+    // restart). Cancelling them on exit is opt-in.
+    const cancelOnExit = /^(1|true|yes)$/i.test(String(this.env?.AGENT_WF_CANCEL_JOBS_ON_EXIT ?? ""));
+    if (!cancelOnExit) {
+      this.ownedJobs.clear();
+      return;
+    }
     for (const [jobId, meta] of [...this.ownedJobs.entries()]) {
       try {
         await cancelStandaloneJob(meta.repo, {

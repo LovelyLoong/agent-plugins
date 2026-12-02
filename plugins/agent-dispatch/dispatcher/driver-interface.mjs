@@ -33,6 +33,10 @@ export const ERROR_CLASSES = Object.freeze({
   WALL_TIMEOUT: "wall_timeout",
   EXEC_FAILED: "exec_failed",
   EMPTY_OUTPUT: "empty_output",
+  OUTPUT_TRUNCATED: "output_truncated",
+  IDLE_STALL: "idle_stall",
+  TOOL_LOOP: "tool_loop",
+  UNSUPPORTED_OPTION: "unsupported_option",
 });
 
 export const FALLBACK_ERROR_CLASSES = new Set([
@@ -696,6 +700,64 @@ export function extractJsonFromText(text) {
   return null;
 }
 
+/**
+ * Strict variant for free-form answers (`dispatch_call` / `dispatch_submit` `parsedOutput`):
+ * only accepts JSON that IS the answer, never an example object quoted somewhere inside a
+ * long Markdown document.
+ *   1. The whole answer parses as a JSON object, or
+ *   2. The answer ends with a fenced code block whose body parses as a JSON object
+ *      (prose followed by a final ```json verdict block).
+ */
+export function extractAnswerJsonObject(text) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.replace(/^﻿/, "").trim();
+  if (!trimmed) return null;
+  const direct = tryParsePlainObject(trimmed);
+  if (direct) return direct;
+  const trailing = trimmed.match(/(?:^|\n) {0,3}```[^\n`]*\n([\s\S]*?)\n {0,3}```$/);
+  return trailing ? tryParsePlainObject(trailing[1]) : null;
+}
+
+/**
+ * Returns the opening fence of a Markdown code block that is never closed, or null.
+ * An answer that stops inside a code block was cut off mid-output (output token limit).
+ */
+export function findUnclosedCodeFence(text) {
+  if (typeof text !== "string" || !text) return null;
+  let open = null;
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!m) continue;
+    const fence = m[1];
+    if (!open) {
+      open = fence;
+    } else if (fence[0] === open[0] && fence.length >= open.length && m[2].trim() === "") {
+      open = null;
+    }
+  }
+  return open;
+}
+
+const MAX_TOKENS_STOP_REASONS = new Set(["max_tokens", "max_output_tokens", "length", "token_limit"]);
+
+/**
+ * Detects a final answer that was cut off before the model finished.
+ *   - `provider_max_tokens`: the CLI reported a max-token stop reason on its final event.
+ *   - `unclosed_code_fence`: the answer ends inside a Markdown code block (some CLIs report
+ *     plain success even when the output limit cut the answer off).
+ * Returns { truncated: boolean, evidence: string | null }.
+ */
+export function detectTruncatedAnswer({ text = "", stopReason = null } = {}) {
+  const reason = typeof stopReason === "string" ? stopReason.trim().toLowerCase() : "";
+  if (reason && MAX_TOKENS_STOP_REASONS.has(reason)) {
+    return { truncated: true, evidence: "provider_max_tokens" };
+  }
+  if (findUnclosedCodeFence(text)) {
+    return { truncated: true, evidence: "unclosed_code_fence" };
+  }
+  return { truncated: false, evidence: null };
+}
+
 function sanitizePathSegment(raw, fallback) {
   const s = String(raw || "")
     .trim()
@@ -1074,6 +1136,9 @@ export function validateDriverContract(driver) {
   }
   if (driver.isTestOnly !== undefined && typeof driver.isTestOnly !== "boolean") {
     fail(`Driver '${driver.id}' optional 'isTestOnly' must be a boolean.`);
+  }
+  if (driver.supportsExtraDirs !== undefined && typeof driver.supportsExtraDirs !== "boolean") {
+    fail(`Driver '${driver.id}' optional 'supportsExtraDirs' must be a boolean.`);
   }
   const requiredFns = [
     "probe",

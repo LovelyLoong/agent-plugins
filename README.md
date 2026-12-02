@@ -41,8 +41,9 @@ Then tell the user to **start a new conversation** (or refresh MCP servers) so t
 
 ### 1. Seven Universal MCP Tools (`agent-dispatch-mcp`)
 - `dispatch_list_capabilities`: Probe locally installed CLIs (`codex`, `claude`, `agy`, `gemini`), preset roles, routing profiles, and provider cooldowns.
-- `dispatch_call`: Synchronous cross-model invocation (default `isolation: "read-only"`). Automatically stamps an out-of-repo `diffHash` receipt when a read-only call completes on a Git repo.
-- `dispatch_submit` / `dispatch_job_status` / `dispatch_cancel`: Non-blocking detached worker execution for parallel multi-vendor design comparisons or long reviews.
+- `dispatch_call`: Synchronous cross-model invocation (default `isolation: "read-only"`). Automatically stamps an out-of-repo `diffHash` receipt when a read-only call completes on a Git repo (pass `reviewReceipt: false` for calls that are not code reviews).
+- `dispatch_submit` / `dispatch_job_status` / `dispatch_cancel`: Non-blocking detached worker execution for parallel multi-vendor design comparisons or long reviews. Jobs outlive the calling session and default to long watchdogs (20 min idle, 90 min total).
+- Long-run safety: `fallback: "none"` pins the named model, `extraDirs` grants access to directories outside the repo, answers cut off by the output limit fail with `OUTPUT_TRUNCATED` (partial text kept), and a write-mode attempt that already ran never falls back to another model. See the `cross-model-dispatch` skill, section 4.
 - `dispatch_workflow_run`: Run or resume stateful task-workflow `DispatchAction`s (`wf-daily`, etc.).
 - `dispatch_policy`: Inspect, list, hot-update, or reset guard workflow policies (`cross-review`) conversationally without editing JSON by hand.
 

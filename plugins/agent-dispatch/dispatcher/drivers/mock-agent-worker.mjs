@@ -22,6 +22,8 @@
  *   - slow_cancel
  *   - fail_verdict
  *   - agent_handoff
+ *   - heartbeat_then_pass (only non-event heartbeat lines for mockConfig.durationMs, then pass)
+ *   - text_answer (final_output text = mockConfig.text, optional mockConfig.stopReason)
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -410,6 +412,35 @@ async function main() {
         },
       })
     );
+    process.exit(0);
+  }
+
+  if (scenario === "heartbeat_then_pass") {
+    // Like a CLI that streams only "still thinking" heartbeats (no normalized events) for a long time.
+    emit({ kind: "session", sessionId });
+    const tickMs = Math.max(20, Number(mockConfig.tickMs ?? 100));
+    const ticks = Math.max(1, Math.ceil(Number(mockConfig.durationMs ?? 1000) / tickMs));
+    for (let i = 1; i <= ticks; i++) {
+      const heartbeat = { type: "system", subtype: "thinking_tokens", estimated_tokens: i * 150 };
+      process.stdout.write(`${JSON.stringify(heartbeat)}\n`);
+      await sleep(tickMs);
+    }
+    writeAndEmitReport(cfg, buildValidReport(meta));
+    process.exit(0);
+  }
+
+  if (scenario === "text_answer") {
+    emit({ kind: "session", sessionId });
+    let text = String(mockConfig.text ?? "Plain answer.");
+    if (mockConfig.echoExtraDirs === true) {
+      text += `\nEXTRA_DIRS=${JSON.stringify(cfg.extraDirs || [])}`;
+    }
+    emit({
+      kind: "final_output",
+      text,
+      structuredOutput: null,
+      ...(mockConfig.stopReason ? { stopReason: String(mockConfig.stopReason) } : {}),
+    });
     process.exit(0);
   }
 

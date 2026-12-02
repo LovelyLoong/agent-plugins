@@ -39,6 +39,7 @@ function buildWorkerConfig({
   promptFilePath = null,
   workspaceRoot = process.cwd(),
   isResume = false,
+  extraDirs = [],
 }) {
   const opts = target?.options && typeof target.options === "object" ? target.options : {};
   const mockConfig =
@@ -66,6 +67,7 @@ function buildWorkerConfig({
     outputFilePath,
     promptFilePath,
     workspaceRoot,
+    extraDirs: Array.isArray(extraDirs) ? extraDirs : [],
     mockConfig,
   };
 }
@@ -103,6 +105,7 @@ export function createMockCliDriver({ allowMockDriver = false, allowTestDrivers 
       outputFilePath = null,
       promptFilePath = null,
       workspaceRoot = process.cwd(),
+      extraDirs = [],
       env = process.env,
     } = opts;
 
@@ -114,6 +117,7 @@ export function createMockCliDriver({ allowMockDriver = false, allowTestDrivers 
       promptFilePath,
       workspaceRoot,
       isResume: false,
+      extraDirs,
     });
 
     return {
@@ -246,6 +250,7 @@ export function createMockCliDriver({ allowMockDriver = false, allowTestDrivers 
     id: ID,
     supportsProviders: SUPPORTS_PROVIDERS,
     supportsResume: true,
+    supportsExtraDirs: true,
     isTestOnly: true,
     probe,
     buildCommand,

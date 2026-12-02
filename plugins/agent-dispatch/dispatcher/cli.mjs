@@ -7,6 +7,8 @@
  *   ask     [--repo <dir>] (--prompt <text> | --prompt-file <path>)
  *           [--role <roleId>] [--profile <name>] [--target <provider:model>] [--effort <level>]
  *           [--idle-timeout-ms <ms>] [--wall-timeout-ms <ms>] [--max-tool-errors <n>]
+ *           [--isolation read-only|shared-write] [--fallback auto|none] [--review-receipt <true|false>]
+ *           [--extra-dirs <dir>[<path-delimiter><dir>...]]
  *           [--dispatch-dir <dir>] [--provider-driver <provider>=<driverId>]
  *           [--allow-test-drivers] [--allow-mock] [--on-event-stderr]
  *   run     [--repo <dir>] [--slug <slug>] [--action <actionId>] [--action-file <path>]
@@ -34,7 +36,13 @@ import {
 import { DISPATCH_EXIT_CODES } from "./driver-interface.mjs";
 import { createDriverRegistry } from "./drivers/index.mjs";
 
-const BOOLEAN_FLAGS = new Set(["allow-mock", "allow-test-drivers", "on-event-stderr", "use-role-prompt"]);
+const BOOLEAN_FLAGS = new Set([
+  "allow-mock",
+  "allow-test-drivers",
+  "on-event-stderr",
+  "use-role-prompt",
+  "review-receipt",
+]);
 
 export function parseCliArgs(argv) {
   const pos = [];
@@ -218,8 +226,12 @@ export async function runCli(argv, env = process.env) {
 
   if (cmd === "ask") {
     let useRolePrompt = false;
+    let reviewReceipt = true;
     try {
       useRolePrompt = parseStrictBooleanFlag(flags["use-role-prompt"], "use-role-prompt");
+      if (flags["review-receipt"] !== undefined) {
+        reviewReceipt = parseStrictBooleanFlag(flags["review-receipt"], "review-receipt") !== false;
+      }
     } catch (err) {
       return {
         ok: false,
@@ -245,6 +257,13 @@ export async function runCli(argv, env = process.env) {
       idleTimeoutMs: commonOpts.idleTimeoutMs,
       wallTimeoutMs: commonOpts.wallTimeoutMs,
       maxRepeatedToolErrors: commonOpts.maxRepeatedToolErrors,
+      // --extra-dirs takes a path-delimiter separated list (";" on Windows, ":" elsewhere).
+      extraDirs:
+        typeof flags["extra-dirs"] === "string"
+          ? flags["extra-dirs"].split(path.delimiter).filter((d) => d.trim().length > 0)
+          : [],
+      fallback: typeof flags.fallback === "string" ? flags.fallback : "auto",
+      reviewReceipt,
       onEvent,
       env,
     });

@@ -66,3 +66,28 @@ Call `dispatch_submit` twice in parallel with the same prompt and `repo`, passin
   `dispatch_policy({ action: "set", workflow: "cross-review", scope: "user", patch: { enabled: false, enforcement: "off" } })`
 - Raise trigger threshold for a specific project only:
   `dispatch_policy({ action: "set", workflow: "cross-review", scope: "project", repo: "/abs/path/to/repo", patch: { trigger: { minChangedLines: 30 } } })`
+
+---
+
+## 4. Long-Running and Free-Form Jobs (planning, multi-model comparisons, write tasks)
+
+| Option | Default | Use it when |
+|---|---|---|
+| `fallback: "none"` | `"auto"` | The answer must come from the exact `target` you named (comparing vendors, a pinned integrator). With `"auto"` a failed attempt may be answered by a routed fallback model; check `target` in the result. |
+| `reviewReceipt: false` | `true` | The read-only call is **not** a code review (planning, brainstorming, research). Otherwise the answer is stamped as a cross-review receipt for the current diff. |
+| `extraDirs: ["/abs/dir", ...]` | none | The model must read (or, with `shared-write`, edit) files outside `repo`. Without it, write-mode sessions are permission-denied outside the workspace. Targets whose driver cannot grant directory access are skipped. |
+| `idleTimeoutMs` / `wallTimeoutMs` | call: 90 s / 10 min; submit: 20 min / 90 min | Raise for very long runs. Any output line from the model CLI (including "still thinking" heartbeats) counts as activity. |
+
+Behavior to rely on:
+
+- **Async jobs outlive your session.** `dispatch_submit` workers are detached; ending or restarting the host session does not cancel them. Poll the `jobId` from any later session. (`AGENT_WF_CANCEL_JOBS_ON_EXIT=1` on the MCP server restores cancel-on-exit.)
+- **Truncated answers fail loudly.** If the model's answer was cut off by its output limit (provider max-token stop, or the answer ends inside an unclosed code block), the result is `ok: false`, `errorCode: "OUTPUT_TRUNCATED"`, and `outputText` holds the partial answer. Ask the same target to continue from where it stopped, or ask it to write long output to files and reply with a short summary.
+- **Shared-write attempts never fall back after they ran.** If a write-mode attempt starts and then fails (stall, crash, tool loop, empty answer), the job ends with `errorCode: "ATTEMPT_FAILED"` instead of letting another model continue on top of half-done edits. Inspect the workspace, then retry deliberately. Provider refusals before work starts (missing CLI, auth, quota, rate limit, unknown model) still fall back.
+- **`parsedOutput` is only set when the answer itself is JSON** (the whole answer, or a final fenced JSON block). Example objects quoted inside a long document are ignored.
+- **Long prompts:** pass `promptFile` (or put the instructions in a file and send a one-line prompt that names it). For a write-mode task whose output is long, have the model write files instead of returning everything as one reply.
+
+Example: three vendors draft the same plan in parallel, each answer guaranteed to come from the named model and never counted as a review:
+
+```json
+{ "repo": "/abs/repo", "target": "<provider>:<model>", "effort": "xhigh", "fallback": "none", "reviewReceipt": false, "promptFile": "/abs/repo/.tmp/brief.md" }
+```

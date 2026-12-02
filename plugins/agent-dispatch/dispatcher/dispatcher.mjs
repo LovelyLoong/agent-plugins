@@ -43,6 +43,8 @@ import {
   FALLBACK_ERROR_CLASSES,
   buildReviewReportOutputSchema,
   classifyErrorText,
+  detectTruncatedAnswer,
+  extractAnswerJsonObject,
   extractJsonFromText,
   resolveDispatchStoreDir,
   resolveFinalAnswerText,
@@ -1008,6 +1010,10 @@ async function executeDriverInvocation({
       try {
         fs.appendFileSync(source === "stderr" ? rawStderrPath : rawStdoutPath, `${line}\n`, "utf8");
       } catch {}
+      // Any stdout line proves the CLI is alive, including provider heartbeats (for example
+      // "still thinking" progress records) that drivers deliberately do not normalize into events.
+      // A long silent reasoning phase must not be mistaken for a hung process.
+      if (source !== "stderr") resetIdleTimer();
       let parsed = [];
       try {
         const res = driver.parseStreamLine(line, streamState);
@@ -1378,7 +1384,30 @@ function handleAbortOrStop({
   return null;
 }
 
+const WATCHDOG_ERROR_CLASSES = Object.freeze({
+  idle_stall: ERROR_CLASSES.IDLE_STALL,
+  wall_timeout: ERROR_CLASSES.WALL_TIMEOUT,
+  tool_loop: ERROR_CLASSES.TOOL_LOOP,
+});
+
+const MAX_ATTEMPT_ERROR_CHARS = 2_000;
+
+function boundErrorText(text) {
+  const s = String(text ?? "");
+  return s.length <= MAX_ATTEMPT_ERROR_CHARS ? s : `${s.slice(0, MAX_ATTEMPT_ERROR_CHARS)} [truncated]`;
+}
+
 function classifyFailureFromExec(execRes) {
+  // Watchdog aborts carry their own reason; never classify them from the raw event stream
+  // (that produced multi-kilobyte "errors" made of heartbeat records).
+  const watchdogClass = WATCHDOG_ERROR_CLASSES[execRes.abortReason?.stopReason];
+  if (watchdogClass) {
+    return {
+      errorClass: watchdogClass,
+      retryAfterMs: null,
+      message: execRes.abortReason.message || execRes.abortReason.stopReason,
+    };
+  }
   if (execRes.abortReason?.stopReason === "fallback_error" || execRes.abortReason?.stopReason === "transient_error") {
     return {
       errorClass: execRes.abortReason.errorClass,
@@ -3273,11 +3302,55 @@ export function getDispatchCapabilities(
   };
 }
 
+/** Default watchdogs for a synchronous call (the caller blocks on it). */
+export const STANDALONE_CALL_DEFAULTS = Object.freeze({ idleTimeoutMs: 90_000, wallTimeoutMs: 600_000 });
+
+/**
+ * Default watchdogs for a detached async job. Flagship models at high reasoning effort routinely
+ * run 20-50 minutes, so async jobs get a 90-minute wall clock and a 20-minute idle window.
+ */
+export const STANDALONE_JOB_DEFAULTS = Object.freeze({ idleTimeoutMs: 1_200_000, wallTimeoutMs: 5_400_000 });
+
+const STANDALONE_FALLBACK_MODES = new Set(["auto", "none"]);
+
+function normalizeExtraDirs(extraDirs, baseDir) {
+  if (extraDirs === null || extraDirs === undefined) return { ok: true, dirs: [] };
+  const list = Array.isArray(extraDirs) ? extraDirs : [extraDirs];
+  const dirs = [];
+  for (const raw of list) {
+    if (typeof raw !== "string" || raw.trim().length === 0) {
+      return { ok: false, error: "extraDirs entries must be non-empty directory paths." };
+    }
+    const abs = path.resolve(baseDir, raw.trim());
+    let stat = null;
+    try {
+      stat = fs.statSync(abs);
+    } catch {}
+    if (!stat || !stat.isDirectory()) {
+      return { ok: false, error: `extraDirs entry is not an existing directory: ${abs}` };
+    }
+    if (!dirs.includes(abs)) dirs.push(abs);
+  }
+  return { ok: true, dirs };
+}
+
 /**
  * General-purpose standalone cross-model call entrypoint.
  * Lets any Agent invoke any configured provider/model (with optional preset role, named profile,
  * abstract tier, custom systemPrompt, or explicit provider:model target) using the same 3-tier
  * routing, multi-provider drivers, cooldown/fallback loop, watchdogs, and external dispatch store.
+ *
+ * Fallback rules:
+ *   - fallback "auto" (default): advance to the next routed target on failure, except that a
+ *     shared-write attempt which already ran and then failed is terminal (it may have edited files,
+ *     and another model must not continue on top of a half-done change). Provider refusals
+ *     (missing CLI, auth, quota, rate limit, unknown model) still advance in every mode.
+ *   - fallback "none": only the resolved primary target is tried.
+ *   - A truncated answer (output limit hit) is always terminal: ok=false, errorCode
+ *     OUTPUT_TRUNCATED, with the partial outputText kept so the caller can ask for a continuation.
+ *
+ * reviewReceipt=false keeps a read-only call (planning, brainstorming) from stamping a
+ * cross-review receipt, so it can never count as a review of the current diff.
  */
 export async function runStandaloneAsk(
   repoRoot = process.cwd(),
@@ -3297,14 +3370,37 @@ export async function runStandaloneAsk(
     providerDriverMap = {},
     extraDrivers = [],
     allowTestDrivers = false,
-    idleTimeoutMs = 90_000,
-    wallTimeoutMs = 600_000,
+    idleTimeoutMs = STANDALONE_CALL_DEFAULTS.idleTimeoutMs,
+    wallTimeoutMs = STANDALONE_CALL_DEFAULTS.wallTimeoutMs,
     maxRepeatedToolErrors = 4,
+    extraDirs = [],
+    fallback = "auto",
+    reviewReceipt = true,
     onEvent = null,
     homeDir = os.homedir(),
     env = process.env,
   } = {}
 ) {
+  const fallbackMode = typeof fallback === "string" && fallback.trim() ? fallback.trim() : "auto";
+  if (!STANDALONE_FALLBACK_MODES.has(fallbackMode)) {
+    return {
+      ok: false,
+      exitCode: DISPATCH_EXIT_CODES.ERROR,
+      errorCode: "INVALID_OPTION",
+      error: `fallback must be "auto" or "none" (got "${fallbackMode}").`,
+    };
+  }
+  const extraDirsRes = normalizeExtraDirs(extraDirs, repoRoot);
+  if (!extraDirsRes.ok) {
+    return {
+      ok: false,
+      exitCode: DISPATCH_EXIT_CODES.ERROR,
+      errorCode: "EXTRA_DIR_INVALID",
+      error: extraDirsRes.error,
+    };
+  }
+  const extraDirList = extraDirsRes.dirs;
+
   let effectivePrompt = typeof prompt === "string" ? prompt.trim() : "";
   if (!effectivePrompt && promptFile) {
     const pAbs = path.resolve(repoRoot, promptFile);
@@ -3433,14 +3529,49 @@ export async function runStandaloneAsk(
     extraDrivers,
   });
 
-  const candidates = [routing.target, ...(routing.fallbackTargets || [])];
+  const candidates =
+    fallbackMode === "none" ? [routing.target] : [routing.target, ...(routing.fallbackTargets || [])];
   const startedAtMs = Date.now();
-  const overallDeadlineMs = startedAtMs + Math.max(5_000, Number(wallTimeoutMs) || 600_000);
+  const overallDeadlineMs =
+    startedAtMs + Math.max(5_000, Number(wallTimeoutMs) || STANDALONE_CALL_DEFAULTS.wallTimeoutMs);
   const attempts = [];
+  const isSharedWrite = syntheticAction.isolation.mode === "shared-write";
+
+  // Terminal failure that deliberately does not advance to another target.
+  const failTerminal = ({ errorCode, error, stopReason, outputText = null, truncation = null, fallbackSkipped = null }) => {
+    const durationMs = Math.max(1, Date.now() - startedAtMs);
+    const nowIso = new Date().toISOString();
+    const payload = {
+      ok: false,
+      exitCode: DISPATCH_EXIT_CODES.ERROR,
+      errorCode,
+      error,
+      askId,
+      jobId: askId,
+      status: "failed",
+      stopReason,
+      ...(outputText ? { outputText } : {}),
+      ...(truncation ? { truncation } : {}),
+      ...(fallbackSkipped ? { fallbackSkipped } : {}),
+      durationMs,
+      attempts,
+    };
+    writeJsonAtomic(jobPaths.jobPath, {
+      schemaVersion: "1.0.0",
+      mode: "standalone-ask",
+      roleId,
+      tier: normalizedTier,
+      isolationMode: syntheticAction.isolation.mode,
+      ...payload,
+      finishedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    return { ...payload, jobDir: normSlash(jobDir) };
+  };
 
   // Capture workspace diff snapshot BEFORE invoking reviewer so concurrent edits during review cannot inherit this receipt
   let preExecDiffHash = null;
-  if (syntheticAction.isolation.mode === "read-only") {
+  if (syntheticAction.isolation.mode === "read-only" && reviewReceipt !== false) {
     try {
       const { config: guardCfg } = loadGuardWorkflowConfig("cross-review", {
         repoRoot: workspaceRoot,
@@ -3465,6 +3596,8 @@ export async function runStandaloneAsk(
     roleId,
     tier: normalizedTier,
     isolationMode: syntheticAction.isolation.mode,
+    fallback: fallbackMode,
+    ...(extraDirList.length > 0 ? { extraDirs: extraDirList.map(normSlash) } : {}),
     status: "running",
     runNonce,
     dispatcherPid: process.pid,
@@ -3523,6 +3656,16 @@ export async function runStandaloneAsk(
       continue;
     }
 
+    if (extraDirList.length > 0 && driver.supportsExtraDirs !== true) {
+      attempts.push({
+        target: tKey,
+        driver: driver.id,
+        errorClass: ERROR_CLASSES.UNSUPPORTED_OPTION,
+        error: `Driver '${driver.id}' cannot grant access to extraDirs.`,
+      });
+      continue;
+    }
+
     const probeRes = driver.probe(env);
     if (!isProbeAvailable(probeRes)) {
       attempts.push({
@@ -3555,6 +3698,7 @@ export async function runStandaloneAsk(
       workspaceRoot,
       persistSession: false,
       wallTimeoutMs: remainingWall,
+      extraDirs: extraDirList,
       env,
     });
     const cmdSpec = normalizeCommandSpec(rawCmd, workspaceRoot, env);
@@ -3600,7 +3744,8 @@ export async function runStandaloneAsk(
       });
 
       // A clean exit without any answer text is a failed attempt (e.g. the model gave up after a
-      // denied tool call): never report it as success, and let the next candidate target try.
+      // denied tool call): never report it as success, and let the next candidate target try
+      // (unless a shared-write attempt already ran: it may have left edits behind).
       if (!outputText) {
         attempts.push({
           target: tKey,
@@ -3610,15 +3755,49 @@ export async function runStandaloneAsk(
           errorClass: ERROR_CLASSES.EMPTY_OUTPUT,
           error: `Driver '${driver.id}' exited cleanly but returned no final answer text.`,
         });
+        if (isSharedWrite) {
+          return failTerminal({
+            errorCode: "EMPTY_OUTPUT",
+            error: `Driver '${driver.id}' exited cleanly but returned no final answer text.`,
+            stopReason: "empty_output",
+            fallbackSkipped: "shared-write attempt already ran; review the workspace before retrying",
+          });
+        }
         continue;
       }
 
-      const parsedOutput = extractJsonFromText(outputText);
+      // An answer cut off by the output limit is not a success, and switching to another model
+      // would silently replace a partial answer: report it with the partial text kept.
+      const truncation = detectTruncatedAnswer({
+        text: outputText,
+        stopReason: execRes.lastFinalOutput?.stopReason ?? null,
+      });
+      if (truncation.truncated) {
+        attempts.push({
+          target: tKey,
+          driver: driver.id,
+          ok: false,
+          stopReason: "output_truncated",
+          errorClass: ERROR_CLASSES.OUTPUT_TRUNCATED,
+          error: `Final answer was cut off (${truncation.evidence}).`,
+        });
+        return failTerminal({
+          errorCode: "OUTPUT_TRUNCATED",
+          error: `The final answer from '${tKey}' was cut off before it finished (${truncation.evidence}). outputText holds the partial answer; ask the same target to continue from where it stopped, or have it write long output to files.`,
+          stopReason: "output_truncated",
+          outputText,
+          truncation: { evidence: truncation.evidence, target: tKey, driver: driver.id },
+        });
+      }
+
+      // Caller-facing parsedOutput only accepts JSON that is the answer itself; the receipt keeps the
+      // lenient extraction so a FAIL verdict object anywhere in a review still blocks.
+      const parsedOutput = extractAnswerJsonObject(outputText);
       const durationMs = Math.max(1, Date.now() - startedAtMs);
       attempts.push({ target: tKey, driver: driver.id, ok: true, exitCode: 0 });
 
       let guardReceipt = null;
-      if (syntheticAction.isolation.mode === "read-only" && outputText.trim().length > 0) {
+      if (syntheticAction.isolation.mode === "read-only" && reviewReceipt !== false && outputText.trim().length > 0) {
         try {
           guardReceipt = recordCrossReviewReceipt(workspaceRoot, {
             target,
@@ -3626,7 +3805,7 @@ export async function runStandaloneAsk(
             roleId,
             isolationMode: syntheticAction.isolation.mode,
             outputText,
-            parsedOutput,
+            parsedOutput: extractJsonFromText(outputText),
             jobId: askId,
             expectedDiffHash: preExecDiffHash,
             dispatchBaseDir,
@@ -3643,6 +3822,7 @@ export async function runStandaloneAsk(
         jobId: askId,
         roleId,
         tier: normalizedTier,
+        isolationMode: syntheticAction.isolation.mode,
         status: "completed",
         ok: true,
         exitCode: DISPATCH_EXIT_CODES.OK,
@@ -3677,7 +3857,9 @@ export async function runStandaloneAsk(
 
     const classified = classifyFailureFromExec(execRes);
     const errClass = classified?.errorClass || ERROR_CLASSES.EXEC_FAILED;
-    const errMsg = classified?.message || `Driver '${driver.id}' stopped with reason '${execRes.stopReason}'`;
+    const errMsg = boundErrorText(
+      classified?.message || `Driver '${driver.id}' stopped with reason '${execRes.stopReason}'`
+    );
     attempts.push({
       target: tKey,
       driver: driver.id,
@@ -3700,6 +3882,17 @@ export async function runStandaloneAsk(
         });
       } catch {}
       continue;
+    }
+
+    // A shared-write attempt that started working and then failed (watchdog, crash, tool loop)
+    // may have edited files; never let another model continue on top of a half-done change.
+    if (isSharedWrite) {
+      return failTerminal({
+        errorCode: "ATTEMPT_FAILED",
+        error: `Shared-write attempt on '${tKey}' failed (${execRes.stopReason}): ${errMsg}`,
+        stopReason: execRes.stopReason,
+        fallbackSkipped: "shared-write attempt already ran; review the workspace before retrying",
+      });
     }
 
     if (idx + 1 < candidates.length && !isWallDeadlineExpired(overallDeadlineMs)) {
@@ -3749,6 +3942,24 @@ export function submitStandaloneAsk(repoRoot = process.cwd(), opts = {}) {
       exitCode: DISPATCH_EXIT_CODES.ERROR,
       errorCode: "MISSING_PROMPT",
       error: "dispatch_submit requires non-empty prompt or promptFile.",
+    };
+  }
+  const fallbackMode = typeof opts.fallback === "string" && opts.fallback.trim() ? opts.fallback.trim() : "auto";
+  if (!STANDALONE_FALLBACK_MODES.has(fallbackMode)) {
+    return {
+      ok: false,
+      exitCode: DISPATCH_EXIT_CODES.ERROR,
+      errorCode: "INVALID_OPTION",
+      error: `fallback must be "auto" or "none" (got "${fallbackMode}").`,
+    };
+  }
+  const extraDirsRes = normalizeExtraDirs(opts.extraDirs, repoRoot);
+  if (!extraDirsRes.ok) {
+    return {
+      ok: false,
+      exitCode: DISPATCH_EXIT_CODES.ERROR,
+      errorCode: "EXTRA_DIR_INVALID",
+      error: extraDirsRes.error,
     };
   }
   const roots = resolveGitRoots(repoRoot);
@@ -3814,9 +4025,12 @@ export function submitStandaloneAsk(repoRoot = process.cwd(), opts = {}) {
       dispatchBaseDir: opts.dispatchBaseDir || null,
       providerDriverMap: opts.providerDriverMap || {},
       allowTestDrivers: opts.allowTestDrivers === true,
-      idleTimeoutMs: opts.idleTimeoutMs ?? 90_000,
-      wallTimeoutMs: opts.wallTimeoutMs ?? 600_000,
+      idleTimeoutMs: opts.idleTimeoutMs ?? STANDALONE_JOB_DEFAULTS.idleTimeoutMs,
+      wallTimeoutMs: opts.wallTimeoutMs ?? STANDALONE_JOB_DEFAULTS.wallTimeoutMs,
       maxRepeatedToolErrors: opts.maxRepeatedToolErrors ?? 4,
+      extraDirs: extraDirsRes.dirs,
+      fallback: fallbackMode,
+      reviewReceipt: opts.reviewReceipt !== false,
       homeDir: opts.homeDir || os.homedir(),
     },
   });
