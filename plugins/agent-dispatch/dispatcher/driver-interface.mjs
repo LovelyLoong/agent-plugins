@@ -714,8 +714,15 @@ export function extractAnswerJsonObject(text) {
   if (!trimmed) return null;
   const direct = tryParsePlainObject(trimmed);
   if (direct) return direct;
-  const trailing = trimmed.match(/(?:^|\n) {0,3}```[^\n`]*\n([\s\S]*?)\n {0,3}```$/);
-  return trailing ? tryParsePlainObject(trailing[1]) : null;
+  // The last fenced block must close the answer; its opener is the nearest fence line above.
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.length < 3 || !/^ {0,3}`{3,}\s*$/.test(lines[lines.length - 1])) return null;
+  for (let i = lines.length - 2; i >= 0; i--) {
+    if (/^ {0,3}`{3,}/.test(lines[i])) {
+      return tryParsePlainObject(lines.slice(i + 1, lines.length - 1).join("\n"));
+    }
+  }
+  return null;
 }
 
 /**

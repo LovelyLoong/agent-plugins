@@ -3597,6 +3597,12 @@ test("18. Long-running standalone calls: heartbeat liveness, shared-write no-fal
   assert.ok(extractJsonFromText(planText), "the lenient extractor (used for review receipts) still sees embedded objects");
   assert.deepEqual(extractAnswerJsonObject('{"verdict":"PASS"}'), { verdict: "PASS" });
   assert.deepEqual(extractAnswerJsonObject('Reviewed.\n\n```json\n{"verdict":"FAIL"}\n```'), { verdict: "FAIL" });
+  assert.deepEqual(
+    extractAnswerJsonObject('Intro\n```js\nconst a = 1;\n```\nMore.\n\n```json\n{"verdict":"FAIL"}\n```'),
+    { verdict: "FAIL" },
+    "an earlier code block must not hide the closing verdict block"
+  );
+  assert.equal(extractAnswerJsonObject('```json\n{"a":1}\n```\nTrailing prose.'), null);
 
   // --- extraDirs flag mapping in the real drivers -----------------------------------------------
   const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "awf-extra-a-"));
