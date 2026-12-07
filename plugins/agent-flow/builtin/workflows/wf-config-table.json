@@ -1,8 +1,9 @@
 {
   "id": "wf-config-table",
   "name": "Config-Table Validate, Export & Unity Verification Pipeline",
-  "description": "Validate a configuration table in read-only mode, export with automatic compensation cleanup on failure, verify via unity.compile with pass-receipt gate, and suspend for operator sign-off.",
+  "description": "[Manual-only / Experimental] Validate a configuration table in read-only mode, export with automatic compensation cleanup on failure, verify via unity.compile with pass-receipt gate, and suspend for operator sign-off.",
   "version": "1.0.0",
+  "triggerMode": "manual",
   "steps": [
     {
       "id": "validate_table",

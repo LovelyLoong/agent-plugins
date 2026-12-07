@@ -986,4 +986,158 @@ describe("mcp-server (stdio JSON-RPC 2.0)", () => {
       rmSafe(tmpRoot);
     }
   });
+
+  it("enforces triggerMode='manual' on flow_list_workflows, flow_run (denied without manualConfirm, 0 disk writes), composite bypass prevention, and confirmed run -> flow_resume", async () => {
+    const tmpRoot = makeTempDir("af-mcp-manual-");
+    const flowHome = path.join(tmpRoot, "flow-home");
+    const runsDir = path.join(tmpRoot, "runs");
+    const workspaceDir = path.join(tmpRoot, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const client = spawnMcpServer({
+      env: { AGENT_FLOW_HOME: flowHome, AGENT_FLOW_STATE_DIR: runsDir },
+      cwd: workspaceDir,
+    });
+
+    try {
+      await client.initialize();
+
+      // 1. Verify flow_run tool schema exposes manualConfirm boolean and manual-only guidance
+      const listTools = await client.request("tools/list", {});
+      const flowRunDef = listTools.result.tools.find((t) => t.name === "flow_run");
+      assert.ok(flowRunDef);
+      assert.match(flowRunDef.description, /triggerMode='manual'/);
+      assert.equal(flowRunDef.inputSchema.properties.manualConfirm.type, "boolean");
+      assert.equal(flowRunDef.inputSchema.properties.manualConfirm.default, false);
+
+      // 2. Verify flow_list_workflows surfaces triggerMode: "manual" on all 3 built-in templates
+      const builtInIds = ["wf-multi-plan", "wf-compile-fix-review", "wf-config-table"];
+      const listedWfs = await client.callTool("flow_list_workflows", { workspaceDir });
+      assert.equal(listedWfs.isError, false);
+      for (const id of builtInIds) {
+        const entry = listedWfs.data.workflows.find((w) => w.id === id);
+        assert.ok(entry, `flow_list_workflows must include '${id}'`);
+        assert.equal(entry.triggerMode, "manual", `flow_list_workflows must return triggerMode='manual' for '${id}'`);
+      }
+
+      // 3. Verify unconfirmed flow_run denies all 3 built-in templates with 0 steps & 0 disk writes
+      for (const id of builtInIds) {
+        const denied = await client.callTool("flow_run", {
+          workspaceDir,
+          workflowId: id,
+          runId: `run_mcp_deny_${id}`,
+        });
+        assert.equal(denied.isError, true);
+        assert.equal(denied.data.ok, false);
+        assert.equal(denied.data.status, "denied");
+        assert.equal(denied.data.code, "MANUAL_TRIGGER_REQUIRED");
+        assert.deepEqual(denied.data.executedThisTurn, []);
+        assert.equal(
+          fs.existsSync(path.join(runsDir, `run_mcp_deny_${id}`)),
+          false,
+          `Denied flow_run('${id}') must leave 0 run directories on disk`
+        );
+      }
+      assert.deepEqual(fs.readdirSync(runsDir), []);
+
+      // 4. Register a manual suspend workflow + an auto outer composite workflow
+      await client.callTool("flow_save_action", {
+        workspaceDir,
+        scope: "user",
+        action: {
+          id: "cli.manual-echo",
+          transport: "cli",
+          sideEffect: "read-only",
+          bin: "node",
+          args: ["-e", "console.log(JSON.stringify({ msg: process.argv[1] }))", "{{msg}}"],
+        },
+      });
+      await client.callTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-mcp-manual-flow",
+          triggerMode: "manual",
+          steps: [
+            { id: "prep", uses: "cli.manual-echo", with: { msg: "$params.topic" } },
+            { id: "gate", kind: "suspend", needs: ["prep"], question: "Proceed?", options: ["yes", "no"] },
+            { id: "finish", uses: "cli.manual-echo", needs: ["gate"], with: { msg: "$signal.decision" } },
+          ],
+        },
+      });
+      await client.callTool("flow_save_action", {
+        workspaceDir,
+        scope: "user",
+        action: {
+          id: "comp.mcp-manual-flow",
+          transport: "composite",
+          sideEffect: "read-only",
+          workflow: "wf-mcp-manual-flow",
+        },
+      });
+      await client.callTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-mcp-outer-auto",
+          triggerMode: "auto",
+          steps: [{ id: "nested", uses: "comp.mcp-manual-flow", with: { topic: "bypass" } }],
+        },
+      });
+
+      // Verify flow_list_workflows reports auto vs manual accurately
+      const listedAfter = await client.callTool("flow_list_workflows", { workspaceDir });
+      assert.equal(
+        listedAfter.data.workflows.find((w) => w.id === "wf-mcp-manual-flow")?.triggerMode,
+        "manual"
+      );
+      assert.equal(
+        listedAfter.data.workflows.find((w) => w.id === "wf-mcp-outer-auto")?.triggerMode,
+        "auto"
+      );
+
+      // 5. Unconfirmed outer composite workflow cannot bypass manual child
+      const compDenied = await client.callTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-mcp-outer-auto",
+        runId: "run_mcp_comp_deny",
+      });
+      assert.equal(compDenied.isError, true);
+      assert.equal(compDenied.data.ok, false);
+      assert.equal(compDenied.data.code, "MANUAL_TRIGGER_REQUIRED");
+      assert.equal(compDenied.data.receipt?.meta?.code, "MANUAL_TRIGGER_REQUIRED");
+      assert.deepEqual(
+        fs.readdirSync(runsDir).filter((d) => d.startsWith("run_mcp_comp_deny__")),
+        []
+      );
+
+      // 6. Confirmed flow_run (manualConfirm: true) suspends cleanly, and flow_resume completes WITHOUT manualConfirm
+      const confirmed = await client.callTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-mcp-manual-flow",
+        runId: "run_mcp_manual_ok",
+        params: { topic: "confirmed-topic" },
+        manualConfirm: true,
+      });
+      assert.equal(confirmed.isError, false);
+      assert.equal(confirmed.data.ok, true);
+      assert.equal(confirmed.data.status, "suspended");
+      assert.equal(confirmed.data.pausedAtStep, "gate");
+
+      const resumed = await client.callTool("flow_resume", {
+        runId: "run_mcp_manual_ok",
+        signal: { decision: "yes" },
+        harness: "antigravity",
+      });
+      assert.equal(resumed.isError, false);
+      assert.equal(resumed.data.ok, true);
+      assert.equal(resumed.data.status, "completed");
+      assert.deepEqual(resumed.data.cacheHits, ["prep"]);
+      assert.deepEqual(resumed.data.executedThisTurn, ["gate", "finish"]);
+    } finally {
+      await client.close();
+      rmSafe(tmpRoot);
+    }
+  });
 });

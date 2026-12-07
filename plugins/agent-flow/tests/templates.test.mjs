@@ -7,6 +7,7 @@ import readline from "node:readline";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { FlowEngine } from "../core/engine.mjs";
 import { createDefaultRegistry } from "../core/registry.mjs";
 import { validateAction, validateWorkflow } from "../core/validator.mjs";
 import { runMockWorkflow } from "../core/mock-runner.mjs";
@@ -91,6 +92,11 @@ describe("Built-in Templates, MCP Server Registry & SKILL.md Verification", () =
       for (const spec of templateSpecs) {
         const wf = registry.getWorkflow(spec.id);
         assert.ok(wf, `Built-in template '${spec.id}' must exist`);
+        assert.equal(wf.triggerMode, "manual", `Built-in template '${spec.id}' must have triggerMode='manual'`);
+        assert.ok(
+          String(wf.description || "").startsWith("[Manual-only / Experimental] "),
+          `Built-in template '${spec.id}' description must start with '[Manual-only / Experimental] '`
+        );
 
         const val = validateWorkflow(wf, registry);
         assert.equal(val.valid, true, `Template '${spec.id}' failed validation: ${val.errors.join("; ")}`);
@@ -439,6 +445,234 @@ describe("Built-in Templates, MCP Server Registry & SKILL.md Verification", () =
       assert.deepEqual(r2.executedThisTurn, ["decision_gate", "step_finish"]);
       // Counter incremented by ONLY 1 (step_finish), proving 0 re-execution of step_prepare!
       assert.equal(Number(fs.readFileSync(counterFile, "utf8")), 2);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("strict manual-only guard: built-in templates & composite children deny without manualConfirm/--manual (0 disk writes) and succeed with --manual + seamless resume", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-flow-manual-guard-"));
+    const flowHome = path.join(tmp, "flow-home");
+    const runsDir = path.join(tmp, "runs");
+    const wsDir = path.join(tmp, "workspace");
+    fs.mkdirSync(flowHome, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    const sharedEnv = {
+      ...process.env,
+      AGENT_FLOW_HOME: flowHome,
+      AGENT_FLOW_STATE_DIR: runsDir,
+    };
+
+    const runCliSub = (args) => {
+      const proc = spawnSync(process.execPath, [CLI_PATH, ...args], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        env: sharedEnv,
+      });
+      return { status: proc.status, json: JSON.parse((proc.stdout || "{}").trim()), stderr: proc.stderr };
+    };
+
+    try {
+      const builtInIds = ["wf-multi-plan", "wf-compile-fix-review", "wf-config-table"];
+
+      // 1. cli.mjs list-workflows surfaces triggerMode: "manual" on all 3 built-in templates
+      const listed = runCliSub(["list-workflows", "--workspace", wsDir]);
+      assert.equal(listed.status, 0);
+      for (const id of builtInIds) {
+        const entry = listed.json.workflows.find((w) => w.id === id);
+        assert.ok(entry, `list-workflows must include '${id}'`);
+        assert.equal(entry.triggerMode, "manual", `list-workflows must surface triggerMode='manual' for '${id}'`);
+      }
+
+      // 2. FlowEngine.run WITHOUT manualConfirm denies all 3 built-ins with 0 steps & 0 runDirs on disk
+      const registry = createDefaultRegistry({
+        workspaceDir: wsDir,
+        homeDir: tmp,
+        env: sharedEnv,
+      });
+      let agentCalls = 0;
+      const engine = new FlowEngine({
+        registry,
+        runsDir,
+        workspaceDir: wsDir,
+        env: sharedEnv,
+        homeDir: tmp,
+        agentHandler: async () => {
+          agentCalls++;
+          return { ok: true };
+        },
+      });
+
+      for (const id of builtInIds) {
+        const res = await engine.run(id, { runId: `run_eng_deny_${id}` });
+        assert.equal(res.ok, false);
+        assert.equal(res.status, "denied");
+        assert.equal(res.code, "MANUAL_TRIGGER_REQUIRED");
+        assert.deepEqual(res.executedThisTurn, []);
+        assert.deepEqual(res.receipts, {});
+        assert.equal(
+          fs.existsSync(path.join(runsDir, `run_eng_deny_${id}`)),
+          false,
+          `Denied FlowEngine.run('${id}') must leave 0 run directories on disk`
+        );
+      }
+      assert.equal(agentCalls, 0);
+      assert.deepEqual(fs.readdirSync(runsDir), []);
+
+      // 3. cli.mjs run WITHOUT --manual denies all 3 built-ins with non-zero exit code & 0 runDirs on disk
+      for (const id of builtInIds) {
+        const cliDeny = runCliSub([
+          "run",
+          id,
+          "--run",
+          `run_cli_deny_${id}`,
+          "--workspace",
+          wsDir,
+        ]);
+        assert.notEqual(cliDeny.status, 0, `cli.mjs run ${id} without --manual must exit non-zero`);
+        assert.equal(cliDeny.json.ok, false);
+        assert.equal(cliDeny.json.status, "denied");
+        assert.equal(cliDeny.json.code, "MANUAL_TRIGGER_REQUIRED");
+        assert.deepEqual(cliDeny.json.executedThisTurn, []);
+        assert.equal(
+          fs.existsSync(path.join(runsDir, `run_cli_deny_${id}`)),
+          false,
+          `Denied cli.mjs run '${id}' must leave 0 run directories on disk`
+        );
+      }
+      assert.deepEqual(fs.readdirSync(runsDir), []);
+
+      // 4. Unconfirmed outer composite workflow invoking a triggerMode: "manual" sub-workflow is denied
+      const saveEcho = runCliSub([
+        "save-action",
+        "--scope",
+        "user",
+        "--workspace",
+        wsDir,
+        "--json",
+        JSON.stringify({
+          id: "cli.manual-step",
+          transport: "cli",
+          sideEffect: "read-only",
+          command: process.execPath,
+          args: ["-e", 'console.log(JSON.stringify({ msg: process.argv[1] }))', "{{msg}}"],
+        }),
+      ]);
+      assert.equal(saveEcho.status, 0);
+
+      const saveManualChild = runCliSub([
+        "save-workflow",
+        "--scope",
+        "user",
+        "--workspace",
+        wsDir,
+        "--json",
+        JSON.stringify({
+          id: "wf-manual-child",
+          triggerMode: "manual",
+          steps: [
+            { id: "child_prep", uses: "cli.manual-step", with: { msg: "$params.topic" } },
+            {
+              id: "child_gate",
+              kind: "suspend",
+              needs: ["child_prep"],
+              question: "Approve manual workflow?",
+              options: ["go", "stop"],
+            },
+            { id: "child_done", uses: "cli.manual-step", needs: ["child_gate"], with: { msg: "$signal.choice" } },
+          ],
+        }),
+      ]);
+      assert.equal(saveManualChild.status, 0);
+
+      const saveCompAct = runCliSub([
+        "save-action",
+        "--scope",
+        "user",
+        "--workspace",
+        wsDir,
+        "--json",
+        JSON.stringify({
+          id: "comp.manual-child",
+          transport: "composite",
+          sideEffect: "read-only",
+          workflow: "wf-manual-child",
+        }),
+      ]);
+      assert.equal(saveCompAct.status, 0);
+
+      const saveAutoOuter = runCliSub([
+        "save-workflow",
+        "--scope",
+        "user",
+        "--workspace",
+        wsDir,
+        "--json",
+        JSON.stringify({
+          id: "wf-auto-outer",
+          triggerMode: "auto",
+          steps: [{ id: "call_manual", uses: "comp.manual-child", with: { topic: "bypass-attempt" } }],
+        }),
+      ]);
+      assert.equal(saveAutoOuter.status, 0);
+
+      const outerDenied = runCliSub([
+        "run",
+        "wf-auto-outer",
+        "--run",
+        "run_outer_bypass",
+        "--workspace",
+        wsDir,
+      ]);
+      assert.notEqual(outerDenied.status, 0);
+      assert.equal(outerDenied.json.ok, false);
+      assert.equal(outerDenied.json.code, "MANUAL_TRIGGER_REQUIRED");
+      assert.equal(outerDenied.json.receipt?.meta?.code, "MANUAL_TRIGGER_REQUIRED");
+      assert.match(String(outerDenied.json.receipt?.error || ""), /MANUAL_TRIGGER_REQUIRED/);
+      const leakedChildDirs = fs
+        .readdirSync(runsDir)
+        .filter((d) => d.startsWith("run_outer_bypass__"));
+      assert.deepEqual(leakedChildDirs, [], "Denied composite manual sub-workflow must create 0 child runDirs");
+
+      // 5. Confirmed cli.mjs run --manual succeeds to suspend, and cli.mjs resume completes WITHOUT --manual
+      const confirmedRun = runCliSub([
+        "run",
+        "--manual",
+        "wf-manual-child",
+        "--run",
+        "run_cli_manual_ok",
+        "--workspace",
+        wsDir,
+        "--params",
+        JSON.stringify({ topic: "explicit-user-run" }),
+      ]);
+      assert.equal(confirmedRun.status, 0);
+      assert.equal(confirmedRun.json.ok, true);
+      assert.equal(confirmedRun.json.status, "suspended");
+      assert.equal(confirmedRun.json.pausedAtStep, "child_gate");
+
+      const metaSaved = JSON.parse(
+        fs.readFileSync(path.join(runsDir, "run_cli_manual_ok", "meta.json"), "utf8")
+      );
+      assert.equal(metaSaved.manualConfirm, true);
+
+      const resumedRun = runCliSub([
+        "resume",
+        "--run",
+        "run_cli_manual_ok",
+        "--workspace",
+        wsDir,
+        "--signal",
+        JSON.stringify({ choice: "go" }),
+      ]);
+      assert.equal(resumedRun.status, 0);
+      assert.equal(resumedRun.json.ok, true);
+      assert.equal(resumedRun.json.status, "completed");
+      assert.deepEqual(resumedRun.json.cacheHits, ["child_prep"]);
+      assert.deepEqual(resumedRun.json.executedThisTurn, ["child_gate", "child_done"]);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

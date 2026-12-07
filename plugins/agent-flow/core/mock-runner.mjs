@@ -202,7 +202,7 @@ export async function runMockWorkflow(
     });
 
     const runId = "mock_run_01";
-    let res = await engine.run(wf.id, { runId, params, harness: "mock" });
+    let res = await engine.run(wf.id, { runId, params, harness: "mock", manualConfirm: true });
     let sigIdx = 0;
 
     while (res.status === "suspended" && sigIdx < resumeSignals.length) {

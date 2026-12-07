@@ -20,6 +20,11 @@
     "version": {
       "type": "string"
     },
+    "triggerMode": {
+      "type": "string",
+      "enum": ["manual", "auto"],
+      "description": "Execution trigger mode. 'manual' workflows require explicit manual confirmation (manualConfirm=true in flow_run or --manual in CLI)."
+    },
     "paramsSchema": {
       "type": "object"
     },

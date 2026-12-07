@@ -716,6 +716,7 @@ export class FlowEngine {
       params = {},
       resumeSignal = null,
       harness = "cli",
+      manualConfirm = false,
       maxCompositeDepth = 5,
       _depth = 0,
       _internalChildToken = null,
@@ -751,10 +752,35 @@ export class FlowEngine {
         : wf.steps;
 
     const runDir = this._resolveRunDir(runId);
+
+    const makeManualDeniedResult = () => ({
+      ok: false,
+      status: "denied",
+      code: "MANUAL_TRIGGER_REQUIRED",
+      reason: `MANUAL_TRIGGER_REQUIRED: Workflow '${workflowId}' has triggerMode="manual" and cannot be triggered automatically. Only invoke it when explicitly requested by the user (pass manualConfirm: true in flow_run or --manual on the CLI).`,
+      runId,
+      workflowId,
+      receipts: {},
+      artifacts: {},
+      executedThisTurn: [],
+      cacheHits: [],
+    });
+
+    if (
+      wf.triggerMode === "manual" &&
+      manualConfirm !== true &&
+      !fs.existsSync(path.join(runDir, "meta.json"))
+    ) {
+      return makeManualDeniedResult();
+    }
+
     const runLock = acquireRunLock(runDir, runId);
 
     try {
     const existingMeta = readRunMeta(runDir);
+    if (!existingMeta && wf.triggerMode === "manual" && manualConfirm !== true) {
+      return makeManualDeniedResult();
+    }
     if (existingMeta) {
       if (existingMeta.parentRunId && _internalChildToken !== INTERNAL_CHILD_TOKEN) {
         const err = new Error(
@@ -788,11 +814,13 @@ export class FlowEngine {
         : params || {};
 
     const effectiveParentRunId = parentRunId || existingMeta?.parentRunId || null;
+    const effectiveManualConfirm = Boolean(manualConfirm || existingMeta?.manualConfirm);
     const meta = {
       schema: "flow-run-meta/v1",
       runId,
       workflowId,
       ...(effectiveParentRunId ? { parentRunId: effectiveParentRunId } : {}),
+      manualConfirm: effectiveManualConfirm,
       params: effectiveParams,
       workspaceDir: normSlash(this.workspaceDir),
       createdAt: existingMeta?.createdAt || nowIso,
@@ -886,11 +914,14 @@ export class FlowEngine {
     };
 
     const makeFailedResult = (failedStep, { reason = null, receipt = null } = {}) => {
+      const effectiveReason = reason || receipt?.violation || receipt?.error || "STEP_FAILED";
+      const effectiveCode = receipt?.meta?.code || null;
       recordEvent({
         type: "run.failed",
         runId,
         failedStep,
-        reason: reason || receipt?.violation || receipt?.error || "STEP_FAILED",
+        reason: effectiveReason,
+        ...(effectiveCode ? { code: effectiveCode } : {}),
         receipt,
       });
       writeRunMeta(runDir, { ...meta, status: "failed", updatedAt: new Date().toISOString() });
@@ -899,7 +930,8 @@ export class FlowEngine {
         runId,
         workflowId,
         failedStep,
-        ...(reason ? { reason } : {}),
+        ...(reason ? { reason } : receipt?.error ? { reason: receipt.error } : {}),
+        ...(effectiveCode ? { code: effectiveCode } : {}),
         ...(receipt ? { receipt } : {}),
         receipts,
         artifacts: blackboard.entries,
@@ -1027,6 +1059,7 @@ export class FlowEngine {
           params: subParams,
           resumeSignal: subSignal,
           harness,
+          manualConfirm: effectiveManualConfirm,
           maxCompositeDepth,
           _depth: nextDepth,
           _internalChildToken: INTERNAL_CHILD_TOKEN,
@@ -1761,6 +1794,7 @@ export class FlowEngine {
       resumeSignal: signal,
       harness,
       abortSignal,
+      manualConfirm: Boolean(meta.manualConfirm),
     });
   }
 

@@ -118,11 +118,13 @@ export async function execute(action, input = {}, ctx = {}) {
     return {
       ok: false,
       output: subResult ?? null,
-      outcome: "fail",
+      outcome: subResult?.status === "denied" ? "denied" : "fail",
       error:
         subResult?.error ||
+        subResult?.reason ||
         `Sub-workflow '${workflowId}' ended with status '${subResult?.status || "failed"}'.`,
       meta: {
+        code: subResult?.code ?? null,
         workflowId,
         depth: nextDepth,
         maxDepth,

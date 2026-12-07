@@ -56,8 +56,8 @@ node plugins/agent-flow/cli.mjs test wf-multi-plan --mock \
   --params '{"topic":"cache eviction strategy"}' \
   --signals '[{"decision":"Proposal A"}]'
 
-# Execute a real durable run, inspect status, and resume after a suspend gate
-node plugins/agent-flow/cli.mjs run wf-multi-plan --workspace /abs/path/to/repo --params '{"topic":"cache eviction"}'
+# Execute a real durable run (built-in templates require --manual), inspect status, and resume after a suspend gate
+node plugins/agent-flow/cli.mjs run wf-multi-plan --manual --workspace /abs/path/to/repo --params '{"topic":"cache eviction"}'
 node plugins/agent-flow/cli.mjs status --run <runId> --workspace /abs/path/to/repo
 node plugins/agent-flow/cli.mjs resume --run <runId> --signal '{"decision":"Proposal A"}' --workspace /abs/path/to/repo
 ```
@@ -243,13 +243,18 @@ When an action with `compensate: "<cleanup-action-id>"` fails, `FlowEngine` auto
 
 ---
 
-## Built-In Starter Templates
+## Built-In Starter Templates (`triggerMode: "manual"`)
 
-| Workflow ID | Summary |
-|---|---|
-| `wf-multi-plan` | 3-model parallel divergence (`forEach`) -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize |
-| `wf-compile-fix-review` | Bounded `unity.compile` + `agent.fix` loop -> provenance-gated read-only blind review -> `suspend` release gate -> summary |
-| `wf-config-table` | `config.validate` -> `config.export` (with `config.cleanup` compensation) -> `unity.compile` (`require-pass-receipt`) -> `suspend` sign-off -> summary |
+All 3 built-in starter templates are **experimental and strictly manual-only (`triggerMode: "manual"`)**:
+- Running them directly requires explicit manual confirmation (`manualConfirm: true` in `flow_run` or `--manual` in `cli.mjs run`). Unconfirmed calls—including from nested `composite` workflows—are denied at runtime with `MANUAL_TRIGGER_REQUIRED` and zero disk writes.
+- Once started manually, subsequent `flow_resume` / `cli.mjs resume` calls resume seamlessly using persisted `meta.json` without needing `manualConfirm` again.
+- Zero-token `flow_test` / `cli.mjs test --mock` dry-runs remain available at any time without side effects.
+
+| Workflow ID | Trigger Mode | Summary |
+|---|---|---|
+| `wf-multi-plan` | `manual` *(experimental)* | 3-model parallel divergence (`forEach`) -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize |
+| `wf-compile-fix-review` | `manual` *(experimental)* | Bounded `unity.compile` + `agent.fix` loop -> provenance-gated read-only blind review -> `suspend` release gate -> summary |
+| `wf-config-table` | `manual` *(experimental)* | `config.validate` -> `config.export` (with `config.cleanup` compensation) -> `unity.compile` (`require-pass-receipt`) -> `suspend` sign-off -> summary |
 
 ---
 

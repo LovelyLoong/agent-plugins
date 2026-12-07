@@ -165,7 +165,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "flow_run",
     description:
-      "Execute a durable workflow recipe with CAS event logging, pluggable policies, RO guards, and HandoffCapsule v1 suspend support.",
+      "Execute a durable workflow recipe with CAS event logging, pluggable policies, RO guards, and HandoffCapsule v1 suspend support. Workflows with triggerMode='manual' (including built-in wf-multi-plan, wf-compile-fix-review, and wf-config-table) are experimental/manual-only and MUST NEVER be auto-triggered from semantic intent or hooks — only pass manualConfirm: true when the user explicitly requested running that workflow.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -175,6 +175,12 @@ export const TOOL_DEFINITIONS = Object.freeze([
         params: { type: "object", default: {} },
         runId: { type: "string", minLength: 1 },
         harness: { type: "string", default: "mcp" },
+        manualConfirm: {
+          type: "boolean",
+          default: false,
+          description:
+            "Required (true) to execute any workflow with triggerMode='manual'. Set true ONLY when the user explicitly requested running this workflow manually in the current conversation; NEVER set true proactively.",
+        },
         workspaceDir: { type: "string" },
         runsDir: { type: "string" },
         homeDir: { type: "string" },
@@ -454,6 +460,7 @@ export class AgentFlowMcpServer {
         count: workflows.length,
         workflows: workflows.map((w) => ({
           id: w.id,
+          triggerMode: w.triggerMode || "auto",
           steps: Array.isArray(w.steps) ? w.steps.length : 0,
           scope: w._scope || null,
           description: w.description || "",
@@ -547,6 +554,7 @@ export class AgentFlowMcpServer {
         runId: args.runId,
         params: args.params || {},
         harness: args.harness || "mcp",
+        manualConfirm: args.manualConfirm === true,
         maxCompositeDepth: args.maxCompositeDepth ?? 5,
         abortSignal: signal,
       });

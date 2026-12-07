@@ -1,16 +1,21 @@
 ---
 name: agent-flow
 description: >-
-  Durable composable workflow orchestration and cross-harness handoff fabric (agent-flow-mcp):
-  author declarative workflows combining heterogeneous agents, CLI tools, MCP servers, HTTP APIs,
-  ESM modules, and composite sub-workflows; validate and dry-run test with --mock (0 tokens);
-  save to user-local or project scope; and suspend/resume across harnesses via <=2KB HandoffCapsules
-  with 100% CAS skip-on-resume and evidence-only policy gates.
+  Manual-only composable workflow orchestration and cross-harness handoff toolset (agent-flow-mcp).
+  Activate ONLY when the user explicitly names agent-flow, flow_*, a specific workflow ID
+  (wf-multi-plan, wf-compile-fix-review, wf-config-table), or explicitly asks to create, test,
+  run, or resume an agent-flow workflow. NEVER auto-trigger built-in workflows proactively from
+  general planning, coding, Unity compilation, or config-table requests.
 ---
 
 # Agent Flow (`agent-flow-mcp`) — Authoring & Handoff Skill
 
-Use **`agent-flow-mcp`** whenever a user wants to turn a repeatable multi-step task (multi-model planning, compile-fix-review loops, config-table pipelines, release checks, or custom third-party tool automations) into a **durable, validated, resumable workflow recipe**.
+> **Strict Manual-Trigger Policy**: All built-in `agent-flow` workflows (`wf-multi-plan`, `wf-compile-fix-review`, `wf-config-table`) are **experimental and strictly manual-only (`triggerMode: "manual"`)**.
+> - **NEVER** auto-trigger any `triggerMode: "manual"` workflow proactively from general planning, coding, Unity compilation, or config-table requests, or from background hooks/rules.
+> - Only call `flow_run` with `manualConfirm: true` (or `agent-flow run ... --manual` on the CLI) when the user has **explicitly requested** running that specific workflow in the current conversation.
+> - Resuming an already manually-started run via `flow_resume(runId, { signal })` does not require `manualConfirm` again.
+
+Use **`agent-flow-mcp`** when the user explicitly asks to author, test, run, or resume a **durable, validated, resumable workflow recipe** with `agent-flow`.
 
 > **Important (Global MCP Usage)**: Always pass `workspaceDir: "/abs/path/to/repo"` (the current workspace root) when calling `agent-flow-mcp` tools so project overlays (`.agent-flow/`) and workspace hashes target the exact repository you are working in.
 
@@ -71,7 +76,7 @@ Whenever the user describes a workflow in natural language, follow this exact 6-
    - Never modify `builtin` scope; override a built-in action or workflow by saving the same `id` in `user` or `project` scope.
 
 6. **Run & hand off across harnesses (`HandoffCapsule v1`)**
-   - Start with `flow_run({ workflowId, params, harness, workspaceDir })`.
+   - Start with `flow_run({ workflowId, params, harness, workspaceDir })` (for workflows with `triggerMode: "manual"`, include `manualConfirm: true` **only** when the user explicitly requested running that workflow).
    - When a `suspend` gate pauses execution, present the compact `HandoffCapsule v1` (`<= 2048` bytes: `question`, `options`, `verifiedEvidence`, pass-by-reference `artifacts`, and `nextCommand`) to the user.
    - Resume from **any** harness (Claude Code, Codex CLI, Antigravity, or terminal CLI) using **only `runId` + `signal`**:
      ```json
@@ -163,9 +168,13 @@ When an `agent` step declares `allowedTools: ["config.validate", "unity.compile"
 
 ---
 
-## 5. Built-In Starter Templates
+## 5. Built-In Starter Templates (`triggerMode: "manual"` — Experimental / Manual-Only)
 
-Inspect or run any built-in template directly (or test first with `flow_test`):
-- **`wf-multi-plan`**: 3-model parallel divergence -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize.
-- **`wf-compile-fix-review`**: Bounded `unity.compile` + `agent.fix` loop -> provenance-gated read-only blind review -> `suspend` release gate -> summary.
-- **`wf-config-table`**: `config.validate` -> `config.export` (with `config.cleanup` compensation) -> `unity.compile` (`require-pass-receipt`) -> `suspend` sign-off -> summary.
+All 3 built-in starter templates declare `"triggerMode": "manual"` and are **experimental, manual-only** workflows:
+- Execution requires an **explicit user request** plus `manualConfirm: true` in `flow_run` (or `--manual` in `agent-flow run`). Calling `flow_run` / `agent-flow run` without manual confirmation is denied at runtime with `MANUAL_TRIGGER_REQUIRED` and zero disk writes.
+- **NEVER** auto-trigger these templates proactively from semantic intent, and **NEVER** wire them into automatic hooks or rules without explicit user opt-in.
+- You may safely inspect (`flow_list_workflows`, `flow_validate`) or dry-run test them at zero token cost (`flow_test` / `agent-flow test --mock`) when requested:
+
+- **`wf-multi-plan`** (`triggerMode: "manual"`, experimental): 3-model parallel divergence -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize.
+- **`wf-compile-fix-review`** (`triggerMode: "manual"`, experimental): Bounded `unity.compile` + `agent.fix` loop -> provenance-gated read-only blind review -> `suspend` release gate -> summary.
+- **`wf-config-table`** (`triggerMode: "manual"`, experimental): `config.validate` -> `config.export` (with `config.cleanup` compensation) -> `unity.compile` (`require-pass-receipt`) -> `suspend` sign-off -> summary.

@@ -31,6 +31,15 @@ import { LeaseManager } from "./gateway/lease-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const BOOLEAN_FLAGS = new Set([
+  "help",
+  "mock",
+  "dry-run",
+  "overwrite",
+  "allow-external-state-dir",
+  "manual",
+]);
+
 export function parseCliArgs(argv = []) {
   const positionals = [];
   const flags = {};
@@ -43,12 +52,21 @@ export function parseCliArgs(argv = []) {
     }
     const eq = token.indexOf("=");
     const key = eq > 0 ? token.slice(2, eq) : token.slice(2);
-    const val =
-      eq > 0
-        ? token.slice(eq + 1)
-        : argv[i + 1] !== undefined && !argv[i + 1].startsWith("--")
-          ? argv[++i]
-          : true;
+    let val;
+    if (eq > 0) {
+      const raw = token.slice(eq + 1);
+      val = BOOLEAN_FLAGS.has(key)
+        ? raw === "true" || raw === "1"
+          ? true
+          : raw === "false" || raw === "0"
+            ? false
+            : raw
+        : raw;
+    } else if (BOOLEAN_FLAGS.has(key)) {
+      val = true;
+    } else {
+      val = argv[i + 1] !== undefined && !argv[i + 1].startsWith("--") ? argv[++i] : true;
+    }
     flags[key] = val;
   }
 
@@ -214,6 +232,7 @@ export async function runCli(argv = [], opts = {}) {
       count: workflows.length,
       workflows: workflows.map((w) => ({
         id: w.id,
+        triggerMode: w.triggerMode || "auto",
         steps: Array.isArray(w.steps) ? w.steps.length : 0,
         scope: w._scope || null,
         description: w.description || "",
@@ -307,6 +326,7 @@ export async function runCli(argv = [], opts = {}) {
       params,
       resumeSignal,
       harness: typeof flags.harness === "string" ? flags.harness : "cli",
+      manualConfirm: flags.manual === true,
     });
     return {
       ok: res.status === "completed" || res.status === "suspended",

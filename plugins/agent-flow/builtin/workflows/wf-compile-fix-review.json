@@ -1,8 +1,9 @@
 {
   "id": "wf-compile-fix-review",
   "name": "Bounded Compile-Fix Loop + Provenance Blind Review",
-  "description": "Run a bounded compile-fix loop via unity.compile + agent.fix (exiting only on external pass receipt), perform a read-only cross-vendor review gated by compile provenance, and suspend for release sign-off.",
+  "description": "[Manual-only / Experimental] Run a bounded compile-fix loop via unity.compile + agent.fix (exiting only on external pass receipt), perform a read-only cross-vendor review gated by compile provenance, and suspend for release sign-off.",
   "version": "1.0.0",
+  "triggerMode": "manual",
   "steps": [
     {
       "id": "compile_fix",
