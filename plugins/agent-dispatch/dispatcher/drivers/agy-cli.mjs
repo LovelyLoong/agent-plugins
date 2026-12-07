@@ -88,6 +88,17 @@ function buildExtraDirArgs(extraDirs) {
     .flatMap((d) => ["--add-dir", d]);
 }
 
+function buildAllowedMcpToolArgs(allowedMcpTools) {
+  const list = (Array.isArray(allowedMcpTools) ? allowedMcpTools : [])
+    .map((t) => String(t || "").trim())
+    .filter(Boolean);
+  if (list.length === 0) return [];
+  return [
+    "--settings",
+    JSON.stringify({ permissions: { allow: list.map((t) => `mcp(${t})`) } }),
+  ];
+}
+
 function probe(env = process.env) {
   const candidates = process.platform === "win32" ? ["agy.exe", "agy"] : ["agy"];
   const res = findExecutableOnPath(candidates, env);
@@ -114,10 +125,12 @@ function buildCommand({
   outputSchemaPath = null,
   outputFilePath: _outputFilePath = null,
   promptFilePath = null,
+  promptViaStdin = false,
   workspaceRoot = process.cwd(),
   persistSession: _persistSession = true,
   wallTimeoutMs = null,
   extraDirs = [],
+  allowedMcpTools = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -134,15 +147,20 @@ function buildCommand({
     ...(mode ? ["--mode", mode] : []),
     ...(target?.model ? ["--model", String(target.model)] : []),
     ...(effort && !modelHasEffortSuffix ? ["--effort", String(effort)] : []),
+    ...(promptViaStdin ? ["--input-format", "stream-json"] : []),
     "--output-format",
     "stream-json",
     ...(outputSchemaPath ? ["--json-schema", outputSchemaPath] : []),
+    ...buildAllowedMcpToolArgs(allowedMcpTools),
     ...buildExtraDirArgs(extraDirs),
     "--print-timeout",
     `${timeoutSec}s`,
-    "--print",
-    effectivePrompt,
+    ...(promptViaStdin ? [] : ["--print", effectivePrompt]),
   ];
+
+  const stdinText = promptViaStdin
+    ? `${JSON.stringify({ event: "user", message: { content: effectivePrompt } })}\n`
+    : "";
 
   return {
     bin,
@@ -152,7 +170,7 @@ function buildCommand({
     env: { ...env },
     shell: false,
     windowsVerbatimArguments: false,
-    stdinText: "",
+    stdinText,
     usesOutputFile: false,
   };
 }
@@ -165,9 +183,11 @@ function buildResumeCommand({
   outputSchemaPath = null,
   outputFilePath: _outputFilePath = null,
   promptFilePath = null,
+  promptViaStdin = false,
   workspaceRoot = process.cwd(),
   wallTimeoutMs = null,
   extraDirs = [],
+  allowedMcpTools = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -184,17 +204,22 @@ function buildResumeCommand({
     ...(mode ? ["--mode", mode] : []),
     ...(target?.model ? ["--model", String(target.model)] : []),
     ...(effort && !modelHasEffortSuffix ? ["--effort", String(effort)] : []),
+    ...(promptViaStdin ? ["--input-format", "stream-json"] : []),
     "--output-format",
     "stream-json",
     ...(outputSchemaPath ? ["--json-schema", outputSchemaPath] : []),
+    ...buildAllowedMcpToolArgs(allowedMcpTools),
     ...buildExtraDirArgs(extraDirs),
     "--print-timeout",
     `${timeoutSec}s`,
     "--conversation",
     String(sessionId),
-    "--print",
-    effectivePrompt,
+    ...(promptViaStdin ? [] : ["--print", effectivePrompt]),
   ];
+
+  const stdinText = promptViaStdin
+    ? `${JSON.stringify({ event: "user", message: { content: effectivePrompt } })}\n`
+    : "";
 
   return {
     bin,
@@ -204,7 +229,7 @@ function buildResumeCommand({
     env: { ...env },
     shell: false,
     windowsVerbatimArguments: false,
-    stdinText: "",
+    stdinText,
     usesOutputFile: false,
   };
 }

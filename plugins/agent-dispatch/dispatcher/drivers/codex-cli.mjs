@@ -38,6 +38,29 @@ function buildExtraDirArgs(extraDirs, sandboxMode) {
     .flatMap((d) => ["--add-dir", d]);
 }
 
+function buildMcpConfigArgs(allowedMcpTools, mcpEnvVars) {
+  const out = [];
+  const safeKeyRe = /^[A-Za-z0-9_-]+$/;
+  for (const entry of Array.isArray(allowedMcpTools) ? allowedMcpTools : []) {
+    const str = String(entry || "").trim();
+    const slash = str.indexOf("/");
+    if (slash <= 0 || slash === str.length - 1) continue;
+    const server = str.slice(0, slash).trim();
+    const tool = str.slice(slash + 1).trim();
+    if (!safeKeyRe.test(server) || !safeKeyRe.test(tool)) continue;
+    out.push("-c", `mcp_servers.${server}.tools.${tool}.approval_mode="approve"`);
+  }
+  if (mcpEnvVars && typeof mcpEnvVars === "object" && !Array.isArray(mcpEnvVars)) {
+    for (const [server, vars] of Object.entries(mcpEnvVars)) {
+      if (!safeKeyRe.test(server) || !Array.isArray(vars)) continue;
+      const cleanVars = vars.map((v) => String(v || "").trim()).filter(Boolean);
+      if (cleanVars.length === 0) continue;
+      out.push("-c", `mcp_servers.${server}.env_vars=[${cleanVars.map((v) => JSON.stringify(v)).join(",")}]`);
+    }
+  }
+  return out;
+}
+
 function readModelOptions(target) {
   const opts = target?.options && typeof target.options === "object" ? target.options : {};
   const reasoningEffort = opts.reasoningEffort || opts.effort || null;
@@ -75,6 +98,8 @@ function buildCommand({
   workspaceRoot = process.cwd(),
   persistSession = true,
   extraDirs = [],
+  allowedMcpTools = [],
+  mcpEnvVars = {},
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -92,6 +117,7 @@ function buildCommand({
     ...(target?.model ? ["-m", String(target.model)] : []),
     ...(reasoningEffort ? ["-c", `model_reasoning_effort="${reasoningEffort}"`] : []),
     ...(serviceTier ? ["-c", `service_tier="${serviceTier}"`] : []),
+    ...buildMcpConfigArgs(allowedMcpTools, mcpEnvVars),
     ...(outputSchemaPath ? ["--output-schema", outputSchemaPath] : []),
     ...(outputFilePath ? ["-o", outputFilePath] : []),
     ...buildExtraDirArgs(extraDirs, sandboxMode),
@@ -120,6 +146,8 @@ function buildResumeCommand({
   outputFilePath = null,
   promptFilePath: _promptFilePath = null,
   workspaceRoot = process.cwd(),
+  allowedMcpTools = [],
+  mcpEnvVars = {},
   env = process.env,
 } = {}) {
   const probed = probe(env);
@@ -135,6 +163,7 @@ function buildResumeCommand({
     ...(target?.model ? ["-m", String(target.model)] : []),
     ...(reasoningEffort ? ["-c", `model_reasoning_effort="${reasoningEffort}"`] : []),
     ...(serviceTier ? ["-c", `service_tier="${serviceTier}"`] : []),
+    ...buildMcpConfigArgs(allowedMcpTools, mcpEnvVars),
     ...(outputSchemaPath ? ["--output-schema", outputSchemaPath] : []),
     ...(outputFilePath ? ["-o", outputFilePath] : []),
     String(sessionId),

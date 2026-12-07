@@ -795,6 +795,31 @@ async function runCallbackCommand(callbackCmd, { slug, actionId, attemptId, roun
   });
 }
 
+function redactSecretText(text, secretList) {
+  let out = String(text ?? "");
+  if (!out || !Array.isArray(secretList) || secretList.length === 0) return out;
+  for (const secret of secretList) {
+    if (typeof secret === "string" && secret.length > 0) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out;
+}
+
+function redactSecretValue(val, secretList) {
+  if (!Array.isArray(secretList) || secretList.length === 0) return val;
+  if (typeof val === "string") return redactSecretText(val, secretList);
+  if (Array.isArray(val)) return val.map((item) => redactSecretValue(item, secretList));
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = redactSecretValue(v, secretList);
+    }
+    return out;
+  }
+  return val;
+}
+
 async function executeDriverInvocation({
   driver,
   cmdSpec,
@@ -807,6 +832,8 @@ async function executeDriverInvocation({
   maxRepeatedToolErrors,
   onEvent,
   phase = "executing",
+  redactSecrets = [],
+  abortSignal = null,
 }) {
   const { jobDir, jobPath, eventsPath, rawStdoutPath, rawStderrPath } = jobPaths;
   const streamState = {};
@@ -830,6 +857,21 @@ async function executeDriverInvocation({
     let forceCloseTimer = null;
     let child = null;
 
+    const secretList = Array.isArray(redactSecrets)
+      ? redactSecrets.filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length)
+      : [];
+    const safeAppendEvent = (evtObj) => {
+      const sanitized = secretList.length > 0 ? redactSecretValue(evtObj, secretList) : evtObj;
+      appendEvent(eventsPath, sanitized, onEvent);
+    };
+
+    const onExternalAbort = () => {
+      triggerAbort({
+        stopReason: "cancelled",
+        message: "Dispatch aborted by caller signal.",
+      });
+    };
+
     const clearTimers = () => {
       if (idleTimer) {
         clearTimeout(idleTimer);
@@ -842,6 +884,11 @@ async function executeDriverInvocation({
       if (forceCloseTimer) {
         clearTimeout(forceCloseTimer);
         forceCloseTimer = null;
+      }
+      if (abortSignal) {
+        try {
+          abortSignal.removeEventListener("abort", onExternalAbort);
+        } catch {}
       }
     };
 
@@ -891,16 +938,12 @@ async function executeDriverInvocation({
       if (abortReason) return;
       abortReason = reason;
       clearTimers();
-      appendEvent(
-        eventsPath,
-        {
-          kind: "dispatcher_abort",
-          driverId: driver.id,
-          stopReason: reason.stopReason,
-          detail: reason.message || reason.question || reason.toolSig || reason.stopReason,
-        },
-        onEvent
-      );
+      safeAppendEvent({
+        kind: "dispatcher_abort",
+        driverId: driver.id,
+        stopReason: reason.stopReason,
+        detail: reason.message || reason.question || reason.toolSig || reason.stopReason,
+      });
       if (child?.pid) {
         terminatePromise = terminateProcessTree(child.pid).catch(() => {});
         forceCloseTimer = setTimeout(() => {
@@ -930,19 +973,20 @@ async function executeDriverInvocation({
 
     const handleParsedEvent = (evt) => {
       if (!evt || typeof evt !== "object") return;
-      allEvents.push(evt);
-      appendEvent(eventsPath, { driverId: driver.id, ...evt }, onEvent);
+      const safeEvt = secretList.length > 0 ? redactSecretValue(evt, secretList) : evt;
+      allEvents.push(safeEvt);
+      safeAppendEvent({ driverId: driver.id, ...safeEvt });
 
       if (
-        evt.kind === "session" ||
-        evt.kind === "progress" ||
-        evt.kind === "warning" ||
-        evt.kind === "final_output"
+        safeEvt.kind === "session" ||
+        safeEvt.kind === "progress" ||
+        safeEvt.kind === "warning" ||
+        safeEvt.kind === "final_output"
       ) {
         resetIdleTimer();
         const now = new Date().toISOString();
-        if (evt.kind === "session" && evt.sessionId) {
-          sessionId = String(evt.sessionId);
+        if (safeEvt.kind === "session" && safeEvt.sessionId) {
+          sessionId = String(safeEvt.sessionId);
           mutateJobForNonce(jobDir, jobPath, runNonce, (cur) => {
             if (cur.status !== "running") return null;
             return {
@@ -955,11 +999,11 @@ async function executeDriverInvocation({
         }
       }
 
-      if (evt.kind === "final_output") {
-        lastFinalOutput = evt;
-      } else if (evt.kind === "progress") {
-        if (evt.toolError === true) {
-          const sig = String(evt.toolSig || evt.toolName || evt.summary || "tool_error");
+      if (safeEvt.kind === "final_output") {
+        lastFinalOutput = safeEvt;
+      } else if (safeEvt.kind === "progress") {
+        if (safeEvt.toolError === true) {
+          const sig = String(safeEvt.toolSig || safeEvt.toolName || safeEvt.summary || "tool_error");
           if (sig === lastToolErrSig) {
             repeatedToolErrCount++;
           } else {
@@ -974,32 +1018,32 @@ async function executeDriverInvocation({
               message: `Detected ${repeatedToolErrCount} consecutive identical tool errors (${sig}).`,
             });
           }
-        } else if (evt.toolError === false && evt.toolSig) {
+        } else if (safeEvt.toolError === false && safeEvt.toolSig) {
           // Only reset streak on an explicit completed non-error tool result (never tool-start/thinking!)
           lastToolErrSig = null;
           repeatedToolErrCount = 0;
         }
-      } else if (evt.kind === "needs_input") {
+      } else if (safeEvt.kind === "needs_input") {
         triggerAbort({
           stopReason: "needs_input",
-          question: String(evt.question || "Agent requested additional input."),
-          source: evt.source || driver.id,
+          question: String(safeEvt.question || "Agent requested additional input."),
+          source: safeEvt.source || driver.id,
         });
-      } else if (evt.kind === "error") {
-        lastErrorEvent = evt;
-        if (FALLBACK_ERROR_CLASSES.has(evt.errorClass)) {
+      } else if (safeEvt.kind === "error") {
+        lastErrorEvent = safeEvt;
+        if (FALLBACK_ERROR_CLASSES.has(safeEvt.errorClass)) {
           triggerAbort({
             stopReason: "fallback_error",
-            errorClass: evt.errorClass,
-            retryAfterMs: evt.retryAfterMs || null,
-            message: evt.message || evt.errorClass,
+            errorClass: safeEvt.errorClass,
+            retryAfterMs: safeEvt.retryAfterMs || null,
+            message: safeEvt.message || safeEvt.errorClass,
           });
-        } else if (evt.errorClass === ERROR_CLASSES.TRANSIENT) {
+        } else if (safeEvt.errorClass === ERROR_CLASSES.TRANSIENT) {
           triggerAbort({
             stopReason: "transient_error",
-            errorClass: evt.errorClass,
-            retryAfterMs: evt.retryAfterMs || null,
-            message: evt.message || "Transient provider error.",
+            errorClass: safeEvt.errorClass,
+            retryAfterMs: safeEvt.retryAfterMs || null,
+            message: safeEvt.message || "Transient provider error.",
           });
         }
       }
@@ -1008,7 +1052,8 @@ async function executeDriverInvocation({
     const processLine = (line, source) => {
       if (line.length === 0) return;
       try {
-        fs.appendFileSync(source === "stderr" ? rawStderrPath : rawStdoutPath, `${line}\n`, "utf8");
+        const persistedLine = secretList.length > 0 ? redactSecretText(line, secretList) : line;
+        fs.appendFileSync(source === "stderr" ? rawStderrPath : rawStdoutPath, `${persistedLine}\n`, "utf8");
       } catch {}
       // Any stdout line proves the CLI is alive, including provider heartbeats (for example
       // "still thinking" progress records) that drivers deliberately do not normalize into events.
@@ -1041,6 +1086,15 @@ async function executeDriverInvocation({
       }
     };
 
+    if (abortSignal?.aborted) {
+      abortReason = {
+        stopReason: "cancelled",
+        message: "Dispatch aborted by caller signal before spawn.",
+      };
+      finish(null, null);
+      return;
+    }
+
     if (overallDeadlineMs > 0 && Date.now() >= overallDeadlineMs) {
       abortReason = {
         stopReason: "wall_timeout",
@@ -1051,7 +1105,16 @@ async function executeDriverInvocation({
     }
 
     const preSpawn = withStateLock(jobDir, () => {
-      if (overallDeadlineMs > 0 && Date.now() >= overallDeadlineMs) {
+      if (abortSignal?.aborted) {
+      abortReason = {
+        stopReason: "cancelled",
+        message: "Dispatch aborted by caller signal before spawn.",
+      };
+      finish(null, null);
+      return;
+    }
+
+    if (overallDeadlineMs > 0 && Date.now() >= overallDeadlineMs) {
         return { ok: false, reason: "wall_timeout" };
       }
       const cur = readJsonSafe(jobPath, null);
@@ -1114,7 +1177,7 @@ async function executeDriverInvocation({
         retryAfterMs: null,
         message: err.message,
       };
-      appendEvent(eventsPath, { driverId: driver.id, ...lastErrorEvent }, onEvent);
+      safeAppendEvent({ driverId: driver.id, ...lastErrorEvent });
       if (FALLBACK_ERROR_CLASSES.has(errorClass) && !abortReason) {
         abortReason = { stopReason: "fallback_error", errorClass, message: err.message };
       }
@@ -1180,6 +1243,14 @@ async function executeDriverInvocation({
     if (postSpawn.cancelled) {
       triggerAbort({ stopReason: "cancelled", message: "Dispatch cancelled during spawn." });
       return;
+    }
+
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        onExternalAbort();
+        return;
+      }
+      abortSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
     resetIdleTimer();
@@ -3376,6 +3447,10 @@ export async function runStandaloneAsk(
     extraDirs = [],
     fallback = "auto",
     reviewReceipt = true,
+    redactSecrets = [],
+    allowedMcpTools = [],
+    mcpEnvVars = {},
+    abortSignal = null,
     onEvent = null,
     homeDir = os.homedir(),
     env = process.env,
@@ -3537,20 +3612,27 @@ export async function runStandaloneAsk(
   const attempts = [];
   const isSharedWrite = syntheticAction.isolation.mode === "shared-write";
 
+  const secretList = Array.isArray(redactSecrets)
+    ? redactSecrets.filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length)
+    : [];
+
   // Terminal failure that deliberately does not advance to another target.
   const failTerminal = ({ errorCode, error, stopReason, outputText = null, truncation = null, fallbackSkipped = null }) => {
     const durationMs = Math.max(1, Date.now() - startedAtMs);
     const nowIso = new Date().toISOString();
+    const safeError = secretList.length > 0 ? redactSecretText(error, secretList) : error;
+    const safeOutputText =
+      outputText && secretList.length > 0 ? redactSecretText(outputText, secretList) : outputText;
     const payload = {
       ok: false,
       exitCode: DISPATCH_EXIT_CODES.ERROR,
       errorCode,
-      error,
+      error: safeError,
       askId,
       jobId: askId,
       status: "failed",
       stopReason,
-      ...(outputText ? { outputText } : {}),
+      ...(safeOutputText ? { outputText: safeOutputText } : {}),
       ...(truncation ? { truncation } : {}),
       ...(fallbackSkipped ? { fallbackSkipped } : {}),
       durationMs,
@@ -3607,7 +3689,11 @@ export async function runStandaloneAsk(
     updatedAt: new Date(startedAtMs).toISOString(),
   });
 
-  fs.writeFileSync(jobPaths.promptPath, fullPrompt, "utf8");
+  let persistedPrompt = fullPrompt;
+  for (const secret of secretList) {
+    persistedPrompt = persistedPrompt.split(secret).join("[REDACTED]");
+  }
+  fs.writeFileSync(jobPaths.promptPath, persistedPrompt, "utf8");
 
   for (let idx = 0; idx < candidates.length; idx++) {
     if (isJobCancellingOrCancelled(jobPaths.jobPath, runNonce)) {
@@ -3688,17 +3774,21 @@ export async function runStandaloneAsk(
       fs.rmSync(attemptOutputPath, { force: true });
     } catch {}
 
+    const effectiveOutputFilePath = secretList.length > 0 ? null : attemptOutputPath;
     const rawCmd = driver.buildCommand({
       target,
       dispatchAction: syntheticAction,
       promptText: fullPrompt,
       outputSchemaPath: null,
-      outputFilePath: attemptOutputPath,
-      promptFilePath: jobPaths.promptPath,
+      outputFilePath: effectiveOutputFilePath,
+      promptFilePath: secretList.length > 0 ? null : jobPaths.promptPath,
+      promptViaStdin: secretList.length > 0,
       workspaceRoot,
       persistSession: false,
       wallTimeoutMs: remainingWall,
       extraDirs: extraDirList,
+      allowedMcpTools: Array.isArray(allowedMcpTools) ? allowedMcpTools : [],
+      mcpEnvVars: mcpEnvVars && typeof mcpEnvVars === "object" ? mcpEnvVars : {},
       env,
     });
     const cmdSpec = normalizeCommandSpec(rawCmd, workspaceRoot, env);
@@ -3715,9 +3805,25 @@ export async function runStandaloneAsk(
       maxRepeatedToolErrors,
       onEvent,
       phase: "standalone_ask",
+      redactSecrets: secretList,
+      abortSignal,
     });
 
-    if (execRes.stopReason === "cancelled" || isJobCancellingOrCancelled(jobPaths.jobPath, runNonce)) {
+    if (secretList.length > 0 && fs.existsSync(attemptOutputPath)) {
+      try {
+        const rawOut = fs.readFileSync(attemptOutputPath, "utf8");
+        const redactedOut = redactSecretText(rawOut, secretList);
+        if (redactedOut !== rawOut) {
+          fs.writeFileSync(attemptOutputPath, redactedOut, "utf8");
+        }
+      } catch {}
+    }
+
+    if (
+      execRes.stopReason === "cancelled" ||
+      abortSignal?.aborted ||
+      isJobCancellingOrCancelled(jobPaths.jobPath, runNonce)
+    ) {
       const durationMs = Math.max(1, Date.now() - startedAtMs);
       return {
         ok: false,
@@ -3733,15 +3839,19 @@ export async function runStandaloneAsk(
     }
 
     if (execRes.stopReason === "completed") {
-      const outputText = resolveFinalAnswerText({
-        outputFilePath: attemptOutputPath,
+      const rawOutputText = resolveFinalAnswerText({
+        outputFilePath: effectiveOutputFilePath,
         events: execRes.allEvents,
         lastFinalOutput: execRes.lastFinalOutput,
         streamState: execRes.streamState,
-        rawStdout: execRes.rawStdout,
-        rawStderr: execRes.rawStderr,
+        rawStdout: secretList.length > 0 ? redactSecretText(execRes.rawStdout, secretList) : execRes.rawStdout,
+        rawStderr: secretList.length > 0 ? redactSecretText(execRes.rawStderr, secretList) : execRes.rawStderr,
         extractFinalOutput: (opts) => driver.extractFinalOutput(opts),
       });
+      const outputText =
+        rawOutputText && secretList.length > 0
+          ? redactSecretText(rawOutputText, secretList)
+          : rawOutputText;
 
       // A clean exit without any answer text is a failed attempt (e.g. the model gave up after a
       // denied tool call): never report it as success, and let the next candidate target try
@@ -3857,9 +3967,10 @@ export async function runStandaloneAsk(
 
     const classified = classifyFailureFromExec(execRes);
     const errClass = classified?.errorClass || ERROR_CLASSES.EXEC_FAILED;
-    const errMsg = boundErrorText(
+    const rawErrMsg = boundErrorText(
       classified?.message || `Driver '${driver.id}' stopped with reason '${execRes.stopReason}'`
     );
+    const errMsg = secretList.length > 0 ? redactSecretText(rawErrMsg, secretList) : rawErrMsg;
     attempts.push({
       target: tKey,
       driver: driver.id,
