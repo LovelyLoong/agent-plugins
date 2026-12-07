@@ -4,8 +4,9 @@
  * Runs:
  *   1. plugins/agent-dispatch/tests/run-all.mjs (6 suites)
  *   2. plugins/unity-pool/tests/run-all.mjs (3 suites)
- *   3. scripts/install.test.mjs (installer/uninstaller/idempotency suite)
- *   4. scripts/privacy-audit.mjs (public-repo secret/path/identity gate)
+ *   3. plugins/agent-flow/tests/run-all.mjs (6 suites)
+ *   4. scripts/install.test.mjs (installer/uninstaller/idempotency suite)
+ *   5. scripts/privacy-audit.mjs (public-repo secret/path/identity gate)
  */
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -17,6 +18,7 @@ const ROOT = path.resolve(__dirname, "..");
 const STEPS = [
   { name: "agent-dispatch", args: [path.join(ROOT, "plugins/agent-dispatch/tests/run-all.mjs")] },
   { name: "unity-pool", args: [path.join(ROOT, "plugins/unity-pool/tests/run-all.mjs")] },
+  { name: "agent-flow", args: [path.join(ROOT, "plugins/agent-flow/tests/run-all.mjs")] },
   { name: "installer", args: ["--test", path.join(ROOT, "scripts/install.test.mjs")] },
   { name: "privacy-audit", args: [path.join(ROOT, "scripts/privacy-audit.mjs")] },
 ];
@@ -29,7 +31,7 @@ for (const step of STEPS) {
   const res = spawnSync(process.execPath, step.args, {
     cwd: ROOT,
     encoding: "utf8",
-    timeout: 240_000,
+    timeout: 360_000,
   });
   const ok = res.status === 0;
   if (!ok) failed = true;

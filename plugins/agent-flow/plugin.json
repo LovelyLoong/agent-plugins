@@ -1,0 +1,20 @@
+{
+  "name": "agent-flow",
+  "displayName": "Agent Flow (Durable Composable Orchestration & Handoff Fabric)",
+  "description": "Zero-dependency durable workflow engine with 3-tier overlay registry, 6 protocol-family transports (CLI, MCP, HTTP, Agent, Module, Composite), CAS skip-on-resume, <=2KB cross-harness HandoffCapsules, and evidence-only policy gates.",
+  "version": "1.0.0",
+  "author": {
+    "name": "LovelyLoong",
+    "url": "https://github.com/LovelyLoong"
+  },
+  "homepage": "https://github.com/LovelyLoong/agent-plugins",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LovelyLoong/agent-plugins.git"
+  },
+  "suggestedPrompts": [
+    "List available agent-flow actions and workflows",
+    "Validate and dry-run test a multi-model workflow recipe with --mock",
+    "Resume a suspended agent-flow run from a HandoffCapsule signal"
+  ]
+}

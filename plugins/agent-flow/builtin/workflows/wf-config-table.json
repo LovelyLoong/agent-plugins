@@ -1,0 +1,74 @@
+{
+  "id": "wf-config-table",
+  "name": "Config-Table Validate, Export & Unity Verification Pipeline",
+  "description": "Validate a configuration table in read-only mode, export with automatic compensation cleanup on failure, verify via unity.compile with pass-receipt gate, and suspend for operator sign-off.",
+  "version": "1.0.0",
+  "steps": [
+    {
+      "id": "validate_table",
+      "uses": "config.validate",
+      "policies": ["read-only-guard"],
+      "with": {
+        "table": "$params.table"
+      }
+    },
+    {
+      "id": "export_table",
+      "uses": "config.export",
+      "needs": ["validate_table"],
+      "compensate": "config.cleanup",
+      "when": {
+        "receiptOf": "validate_table",
+        "outcome": "pass"
+      },
+      "with": {
+        "table": "$params.table",
+        "outputFile": "$params.outputFile"
+      }
+    },
+    {
+      "id": "unity_verify",
+      "uses": "unity.compile",
+      "needs": ["export_table"],
+      "policies": ["require-pass-receipt"],
+      "with": {
+        "repo": "$workspace",
+        "steps": ["compile"]
+      }
+    },
+    {
+      "id": "review_gate",
+      "kind": "suspend",
+      "needs": ["unity_verify"],
+      "question": "Confirm exported config table and Unity verification?",
+      "options": ["accept", "rollback"]
+    },
+    {
+      "id": "summary",
+      "uses": "agent.call",
+      "needs": ["review_gate"],
+      "when": {
+        "signalEquals": { "path": "decision", "value": "accept" }
+      },
+      "policies": ["read-only-guard", "require-provenance:unity.compile"],
+      "with": {
+        "decision": "$signal",
+        "exportRef": "$artifactRef.export_table",
+        "prompt": "Produce a concise config-table export and Unity verification summary."
+      }
+    },
+    {
+      "id": "rollback",
+      "uses": "config.cleanup",
+      "needs": ["review_gate"],
+      "when": {
+        "signalEquals": { "path": "decision", "value": "rollback" }
+      },
+      "with": {
+        "tempFile": "$artifact.export_table.outputFile",
+        "backupFile": "$artifact.export_table.backupFile",
+        "expectedSha256": "$artifact.export_table.outputSha256"
+      }
+    }
+  ]
+}

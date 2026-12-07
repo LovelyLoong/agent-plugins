@@ -1,0 +1,7 @@
+{
+  "id": "agent.call",
+  "transport": "agent",
+  "sideEffect": "read-only",
+  "cacheable": true,
+  "description": "Invoke any heterogeneous model via agent-dispatch in read-only mode"
+}

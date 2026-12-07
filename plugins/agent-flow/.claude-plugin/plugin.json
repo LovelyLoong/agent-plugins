@@ -1,0 +1,13 @@
+{
+  "name": "agent-flow",
+  "version": "1.0.0",
+  "description": "Durable composable orchestration and cross-harness handoff fabric for heterogeneous agents, MCP tools, CLIs, and HTTP APIs.",
+  "author": {
+    "name": "LovelyLoong",
+    "url": "https://github.com/LovelyLoong"
+  },
+  "homepage": "https://github.com/LovelyLoong/agent-plugins",
+  "repository": "https://github.com/LovelyLoong/agent-plugins",
+  "license": "MIT",
+  "skills": "./skills/"
+}

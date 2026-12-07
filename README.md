@@ -28,12 +28,13 @@ Then tell the user to **start a new conversation** (or refresh MCP servers) so t
 
 ---
 
-## Included Plugins (2 Completely Decoupled Packages)
+## Included Plugins (3 Completely Decoupled Packages)
 
 | Plugin | Purpose | Coupling |
 |---|---|---|
 | [`plugins/agent-dispatch/`](plugins/agent-dispatch/) | **Universal Multi-Provider Cross-Model MCP (`agent-dispatch-mcp`)** + 3-tier global model router + dual-mode workflow engine (`task` & `guard`) + built-in opt-in **`cross-review`** guard workflow & unified `hook-runner.mjs` | Zero Unity dependencies; zero third-party npm packages |
 | [`plugins/unity-pool/`](plugins/unity-pool/) | **Unity Editor Concurrent Lease Pool MCP (`unity-pool-mcp`)** driving Unity's official CLI (Unity 6+), UniCLI, or plain batchmode, with machine-wide concurrency quota, worktree slot isolation (Unity project may sit in a repo subfolder), warm-idle eviction, orphan reaping, and tamper-evident `AttestationReceipt v1.0.0` | Zero `agent-dispatch` runtime dependencies; zero third-party npm packages |
+| [`plugins/agent-flow/`](plugins/agent-flow/) | **Durable Composable Workflow & Cross-Harness Handoff Fabric (`agent-flow-mcp` + `agent-flow` CLI)** with 6 open protocol-family transports, 3-tier overlay registry, Artifact Blackboard & `<=2KB` `HandoffCapsule v1`, Scoped Capability Gateway, and pluggable evidence-only policy interceptors | Decoupled package (optional bridge to `agent-dispatch` for `agent` steps); zero third-party npm packages |
 
 ---
 
@@ -64,14 +65,15 @@ Then tell the user to **start a new conversation** (or refresh MCP servers) so t
 Default installation (`node scripts/install.mjs`) installs **pure tools only** (no blocking hooks). Opt in whenever you want:
 
 ```bash
-# Install only one plugin (e.g., skip unity-pool on non-Unity machines)
-node ~/.agent-plugins/scripts/install.mjs --plugins agent-dispatch
+# Install only selected plugin(s) (e.g., skip unity-pool on non-Unity machines, or install only agent-flow)
+node ~/.agent-plugins/scripts/install.mjs --plugins agent-dispatch,agent-flow
+node ~/.agent-plugins/scripts/install.mjs --plugins agent-flow
 
 # Enable Stop hooks for detected hosts (Claude Code / Codex CLI / Antigravity)
 node ~/.agent-plugins/scripts/install.mjs --mode hook
 
 # Enable strict mode + install Git pre-push hook in a specific repository
-node ~/.agent-plugins/scripts/install.mjs --mode strict --install-git-hook /path/to/repo
+node ~/.agent-plugins/scripts/install.mjs --mode strict --install-git-hook /abs/path/to/repo
 
 # Inspect installation status without modifying files
 node ~/.agent-plugins/scripts/install.mjs --doctor
@@ -84,13 +86,27 @@ node ~/.agent-plugins/scripts/install.mjs --uninstall
 
 ---
 
+## `agent-flow` Highlights
+
+See [`plugins/agent-flow/README.md`](plugins/agent-flow/README.md) for full documentation and JSON examples.
+
+- **10 MCP Tools (`agent-flow-mcp`)**: `flow_list_actions`, `flow_list_workflows`, `flow_save_action`, `flow_save_workflow`, `flow_validate`, `flow_test` (zero-token `--mock` sandbox), `flow_run`, `flow_resume`, `flow_status`, and `flow_invoke_tool` (Scoped Capability Gateway for step-scoped `allowedTools` leases).
+- **6 Open-Ended Protocol-Family Transports**: `cli`, `mcp`, `http`, `agent`, `module`, and `composite` — bind any local tool, stdio MCP server, REST API, heterogeneous model, ESM transform, or nested sub-workflow with zero engine changes.
+- **3-Tier Overlay Registry**: `builtin < user (~/.config/agent-flow/, $AGENT_FLOW_HOME, zero repo pollution) < project (<repo>/.agent-flow/)`. Defaults to `user` scope so personal recipes work across all repos without dirtying Git.
+- **`<=2KB` `HandoffCapsule v1` Cross-Harness Resume**: `suspend` gates emit a bounded `<= 2048` UTF-8 byte capsule (`question`, `options`, pass-by-reference `artifacts`, `verifiedEvidence`, `nextCommand`). Resume from any harness using only `runId` + `signal`, backed by an out-of-repo durable event log and **100% CAS skip-on-resume** for completed steps.
+- **Pluggable Evidence-Only Policies & Failure `compensate` Hooks**: Built-in interceptors (`read-only-guard`, `require-pass-receipt`, `require-provenance:<id>`, `external-write-gate`, `cross-vendor-blind-review`, `docsync-ace`) enforce verifiable evidence rather than model self-reports, while `compensate` hooks automatically trigger rollback/cleanup on failure.
+- **Built-In Starter Templates**: `wf-multi-plan` (parallel multi-model divergence -> blind anonymization -> synthesis -> suspend), `wf-compile-fix-review` (bounded compile-fix loop -> provenance-gated blind review -> release gate), and `wf-config-table` (validate -> export with cleanup compensation -> compile receipt -> sign-off).
+
+---
+
 ## Repository Layout
 
 ```text
 agent-plugins/
 ├── plugins/
 │   ├── agent-dispatch/      # Universal cross-model MCP, 3-tier router, guard workflows, hook-runner
-│   └── unity-pool/          # Standalone Unity Editor lease pool MCP & CLI (official Unity CLI / UniCLI / batchmode)
+│   ├── unity-pool/          # Standalone Unity Editor lease pool MCP & CLI (official Unity CLI / UniCLI / batchmode)
+│   └── agent-flow/          # Durable workflow fabric MCP & CLI, 6 transports, blackboard/CAS, policies, templates
 ├── templates/
 │   ├── models.multi-cli.json
 │   ├── policy/cross-review.default.json
@@ -109,7 +125,7 @@ agent-plugins/
 npm test
 ```
 
-Runs all `agent-dispatch` tests (core, schemas, adversarial canaries, Python wire, dispatcher + guard workflows + hook-runner + MCP E2E), all `unity-pool` tests (golden hash parity, 10-tool MCP stdio, broker hardening, Unity-project-in-subfolder + official Unity CLI driver), installer idempotency tests, and the public-repo privacy audit.
+Runs all `agent-dispatch` tests (core, schemas, adversarial canaries, Python wire, dispatcher + guard workflows + hook-runner + MCP E2E), all `unity-pool` tests (golden hash parity, 10-tool MCP stdio, broker hardening, Unity-project-in-subfolder + official Unity CLI driver), all `agent-flow` tests (`npm run test:agent-flow`: core/registry/blackboard/CAS, 6 transports, engine/loops/suspend-resume, policies & Scoped Capability Gateway, 10-tool MCP stdio & CLI, and built-in templates), installer idempotency tests, and the public-repo privacy audit.
 
 ## License
 

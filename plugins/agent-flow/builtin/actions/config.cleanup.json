@@ -1,0 +1,17 @@
+{
+  "id": "config.cleanup",
+  "transport": "cli",
+  "sideEffect": "workspace-write",
+  "cacheable": false,
+  "command": "${node}",
+  "args": [
+    "-e",
+    "const fs=require('fs'),p=require('path'),cr=require('crypto');const norm=s=>process.platform==='win32'?p.resolve(s).toLowerCase():p.resolve(s);const realDeep=t=>{let c=p.resolve(t),r=[];while(true){try{const d=fs.realpathSync(c);return r.length?p.join(d,...r.reverse()):d;}catch{const par=p.dirname(c);if(par===c)return p.resolve(t);r.push(p.basename(c));c=par;}}};const root=norm(realDeep(process.cwd()));const inside=t=>{const x=norm(realDeep(t));return x===root||x.startsWith(root+p.sep);};const explicit=process.argv[1],origOut=process.argv[2],backupFile=process.argv[3],expectedSha=process.argv[4];const target=explicit||(origOut?origOut+'.tmp':'config-export.tmp');const abs=p.resolve(target);if(!inside(abs)||!inside(p.dirname(abs))){console.error('Path escapes workspace: '+target);process.exit(1);}try{if(fs.lstatSync(abs).isSymbolicLink()){console.error('Symlink target rejected: '+target);process.exit(1);}}catch{}if(expectedSha){if(!fs.existsSync(abs)){console.error('Rollback target missing: '+target);process.exit(1);}const actual='sha256:'+cr.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');if(actual!==expectedSha){console.error('Rollback hash mismatch: '+target);process.exit(1);}}let restored=false;if(explicit&&backupFile){const bakAbs=p.resolve(backupFile);if(!inside(bakAbs)||!inside(p.dirname(bakAbs))){console.error('Backup escapes workspace: '+backupFile);process.exit(1);}try{if(fs.lstatSync(bakAbs).isSymbolicLink()){console.error('Symlink backup rejected');process.exit(1);}}catch{}if(!fs.existsSync(bakAbs)){console.error('Rollback backup missing: '+backupFile);process.exit(1);}fs.renameSync(bakAbs,abs);restored=true;}else{if(fs.existsSync(abs))fs.unlinkSync(abs);}if(!explicit&&origOut){const baseAbs=p.resolve(origOut),dir=p.dirname(baseAbs),pref=p.basename(baseAbs)+'.tmp.';if(inside(dir)&&fs.existsSync(dir)){for(const n of fs.readdirSync(dir)){if(n.startsWith(pref)){const f=p.join(dir,n);try{if(inside(f)&&!fs.lstatSync(f).isSymbolicLink())fs.unlinkSync(f);}catch{}}}}}console.log(JSON.stringify({cleaned:true,restored,target}));",
+    "--",
+    "{{tempFile}}",
+    "{{originalInput.outputFile}}",
+    "{{backupFile}}",
+    "{{expectedSha256}}"
+  ],
+  "description": "Compensating cleanup action that removes partial config-table export artifacts after a write failure"
+}

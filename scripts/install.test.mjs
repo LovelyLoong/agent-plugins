@@ -53,20 +53,24 @@ test("1. Default install (--mode tools) registers MCPs & skills across 3 hosts, 
     assert.ok(agyMcp.mcpServers["user-custom-mcp"]);
     assert.ok(agyMcp.mcpServers["agent-dispatch-mcp"]);
     assert.ok(agyMcp.mcpServers["unity-pool-mcp"]);
+    assert.ok(agyMcp.mcpServers["agent-flow-mcp"]);
 
     const claudeMcp = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8"));
     assert.ok(claudeMcp.mcpServers["other-mcp"]);
     assert.ok(claudeMcp.mcpServers["agent-dispatch-mcp"]);
     assert.ok(claudeMcp.mcpServers["unity-pool-mcp"]);
+    assert.ok(claudeMcp.mcpServers["agent-flow-mcp"]);
 
     const codexToml = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
     assert.match(codexToml, /\[mcp_servers\.user_existing\]/);
     assert.match(codexToml, /\[mcp_servers\.agent-dispatch-mcp\]/);
     assert.match(codexToml, /\[mcp_servers\.unity-pool-mcp\]/);
+    assert.match(codexToml, /\[mcp_servers\.agent-flow-mcp\]/);
 
     // Verify skills copied
     assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "cross-model-dispatch", "SKILL.md")), true);
     assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "unity-pool", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "agent-flow", "SKILL.md")), true);
 
     // Verify models.json created with current default model ids & cross-review initialized disabled
     assert.equal(fs.existsSync(path.join(cfg, "models.json")), true);
@@ -109,6 +113,7 @@ test("1. Default install (--mode tools) registers MCPs & skills across 3 hosts, 
     // Idempotency: Codex TOML has exact 1 section per server
     const codexToml2 = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
     assert.equal((codexToml2.match(/\[mcp_servers\.agent-dispatch-mcp\]/g) || []).length, 1);
+    assert.equal((codexToml2.match(/\[mcp_servers\.agent-flow-mcp\]/g) || []).length, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -173,7 +178,10 @@ test("2. Opt-in hook/strict mode, idempotent hook merge, doctor check, and clean
     assert.equal(doc.crossReviewPolicy.enabled, true);
     assert.equal(doc.crossReviewPolicy.enforcement, "strict");
     assert.ok(doc.mcpRegistered.antigravity.includes("agent-dispatch-mcp"));
+    assert.ok(doc.mcpRegistered.antigravity.includes("agent-flow-mcp"));
+    assert.ok(doc.mcpRegistered.claude.includes("agent-flow-mcp"));
     assert.ok(doc.mcpRegistered.codex.includes("agent-dispatch-mcp"));
+    assert.ok(doc.mcpRegistered.codex.includes("agent-flow-mcp"));
 
     // Uninstalling ONLY unity-pool MUST preserve agent-dispatch hooks & cross-review enabled state
     const unUnityOnly = runInstaller({
@@ -209,8 +217,11 @@ test("2. Opt-in hook/strict mode, idempotent hook merge, doctor check, and clean
     assert.match(prePushAfter, /echo user-pre-push/);
     assert.doesNotMatch(prePushAfter, /hook-runner\.mjs/);
 
-    // models.json preserved, cross-review disabled
+    // models.json preserved, cross-review disabled, agent-flow cleanly removed
     assert.equal(fs.existsSync(path.join(cfg, "models.json")), true);
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "agent-flow")), false);
+    const agyAfter = JSON.parse(fs.readFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), "utf8"));
+    assert.equal(agyAfter.mcpServers["agent-flow-mcp"], undefined);
     const polAfter = JSON.parse(fs.readFileSync(path.join(cfg, "workflows", "cross-review.json"), "utf8"));
     assert.equal(polAfter.enabled, false);
     assert.equal(polAfter.enforcement, "off");
@@ -223,6 +234,97 @@ test("2. Opt-in hook/strict mode, idempotent hook merge, doctor check, and clean
       /Malformed JSON/
     );
     assert.equal(fs.readFileSync(malformedClaude, "utf8"), "{ invalid json");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("3. Codex TOML handles inline comments on managed/following headers and emits env_vars for agent-flow-mcp", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ap-inst3-"));
+  try {
+    const home = path.join(tmp, "home");
+    const cfg = path.join(tmp, "cfg");
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+
+    const codexTomlPath = path.join(home, ".codex", "config.toml");
+    fs.writeFileSync(
+      codexTomlPath,
+      [
+        'model = "gpt-6.2-astra"',
+        "",
+        '[mcp_servers.agent-flow-mcp] # managed section with inline comment',
+        'command = "old-node"',
+        'args = ["/old/path.mjs"]',
+        "",
+        '[mcp_servers.user_keep] # following section with [brackets] in comment',
+        'command = "echo"',
+        'args = ["preserve-me"]',
+        "",
+        '[[skills.config]] # array of tables after managed section',
+        'path = "/tmp/example/SKILL.md"',
+        'enabled = false',
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const res = runInstaller({
+      homeDir: home,
+      configDir: cfg,
+      plugins: "agent-flow",
+      hosts: "codex",
+      clisOverride: FAKE_CLIS,
+    });
+    assert.equal(res.ok, true);
+
+    const updated = fs.readFileSync(codexTomlPath, "utf8");
+    assert.equal((updated.match(/\[mcp_servers\.agent-flow-mcp\]/g) || []).length, 1);
+    assert.doesNotMatch(updated, /old-node/);
+    assert.match(updated, /\[mcp_servers\.user_keep\] # following section/);
+    assert.match(updated, /preserve-me/);
+    assert.match(updated, /\[\[skills\.config\]\] # array of tables/);
+    assert.match(updated, /env_vars = \["AGENT_FLOW_HOME", "AGENT_FLOW_STATE_DIR"\]/);
+
+    // Also test [[array_of_tables]] and single-quoted [projects.'C:/Work/#assets'] immediately following (#8, #11)
+    fs.writeFileSync(
+      codexTomlPath,
+      [
+        '[mcp_servers.agent-flow-mcp]',
+        'command = "old-node"',
+        'args = ["/old.mjs"]',
+        "",
+        "[projects.'C:/Work/#assets']",
+        'trust_level = "trusted"',
+        "",
+        '[[skills.config]]',
+        'path = "/tmp/immediate/SKILL.md"',
+        'enabled = true',
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    runInstaller({ homeDir: home, configDir: cfg, plugins: "agent-flow", hosts: "codex", clisOverride: FAKE_CLIS });
+    const afterImmediate = fs.readFileSync(codexTomlPath, "utf8");
+    assert.match(afterImmediate, /\[projects\.'C:\/Work\/#assets'\]/);
+    assert.match(afterImmediate, /trust_level = "trusted"/);
+    assert.match(afterImmediate, /\[\[skills\.config\]\]/);
+    assert.match(afterImmediate, /\/tmp\/immediate\/SKILL\.md/);
+
+    // Uninstall must remove managed section without clobbering single-quoted section or [[skills.config]]
+    const un = runInstaller({
+      homeDir: home,
+      configDir: cfg,
+      plugins: "agent-flow",
+      hosts: "codex",
+      uninstall: true,
+      clisOverride: FAKE_CLIS,
+    });
+    assert.equal(un.ok, true);
+    const afterUn = fs.readFileSync(codexTomlPath, "utf8");
+    assert.doesNotMatch(afterUn, /\[mcp_servers\.agent-flow-mcp\]/);
+    assert.match(afterUn, /\[projects\.'C:\/Work\/#assets'\]/);
+    assert.match(afterUn, /\[\[skills\.config\]\]/);
+    assert.match(afterUn, /\/tmp\/immediate\/SKILL\.md/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-flow/handoff-capsule.schema.json",
+  "title": "AgentFlow HandoffCapsule v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "runId",
+    "workflowId",
+    "pausedAtStep",
+    "question",
+    "artifacts",
+    "verifiedEvidence",
+    "nextCommand"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "handoff-capsule/v1"
+    },
+    "runId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workflowId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pausedAtStep": {
+      "type": "string",
+      "minLength": 1
+    },
+    "question": {
+      "type": "string"
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["key", "uri"],
+        "additionalProperties": false,
+        "properties": {
+          "key": { "type": "string" },
+          "uri": { "type": "string" },
+          "summary": { "type": "string" }
+        }
+      }
+    },
+    "verifiedEvidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stepId", "outcome"],
+        "additionalProperties": false,
+        "properties": {
+          "stepId": { "type": "string" },
+          "actionId": { "type": "string" },
+          "outcome": { "type": "string" },
+          "receiptId": { "type": "string" }
+        }
+      }
+    },
+    "nextCommand": {
+      "type": "string"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

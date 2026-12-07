@@ -1,7 +1,7 @@
 {
   "name": "agent-plugins",
   "version": "1.0.0",
-  "description": "Zero-dependency open-source plugin monorepo for AI coding agents: universal multi-provider agent-dispatch MCP + guard workflows, and unity-pool-mcp concurrent Unity Editor lease broker.",
+  "description": "Zero-dependency open-source plugin monorepo for AI coding agents: universal multi-provider agent-dispatch MCP + guard workflows, unity-pool-mcp concurrent Unity Editor lease broker, and agent-flow durable workflow orchestration fabric.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -12,12 +12,16 @@
   "engines": {
     "node": ">=20.0.0"
   },
+  "bin": {
+    "agent-flow": "./plugins/agent-flow/cli.mjs"
+  },
   "dependencies": {},
   "scripts": {
     "install-plugins": "node scripts/install.mjs",
     "test": "node scripts/run-all-tests.mjs",
     "test:agent-dispatch": "node plugins/agent-dispatch/tests/run-all.mjs",
     "test:unity-pool": "node plugins/unity-pool/tests/run-all.mjs",
+    "test:agent-flow": "node plugins/agent-flow/tests/run-all.mjs",
     "test:installer": "node --test scripts/install.test.mjs",
     "test:privacy": "node scripts/privacy-audit.mjs"
   }

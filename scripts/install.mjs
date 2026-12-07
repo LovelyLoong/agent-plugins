@@ -5,13 +5,14 @@
  * Installs, updates, verifies, or uninstalls:
  *   - plugins/agent-dispatch (agent-dispatch-mcp + cross-model-dispatch skill + cross-review guard)
  *   - plugins/unity-pool     (unity-pool-mcp + unity-pool skill)
+ *   - plugins/agent-flow     (agent-flow-mcp + agent-flow skill)
  *
  * Default behavior (`--mode tools`):
  *   - Installs pure tools only (MCP servers + skills + non-destructive models.json + cross-review.json with enabled:false).
  *   - Does NOT inject any blocking hooks into host configs unless `--mode hook` / `--enable-hooks` / `--mode strict` is explicitly requested.
  *
  * Usage:
- *   node scripts/install.mjs [--plugins all|agent-dispatch|unity-pool]
+ *   node scripts/install.mjs [--plugins all|agent-dispatch|unity-pool|agent-flow]
  *                            [--hosts auto|claude,codex,antigravity]
  *                            [--mode tools|hook|strict] [--enable-hooks]
  *                            [--install-git-hook <repoPath>]
@@ -47,6 +48,15 @@ const PLUGIN_CATALOG = Object.freeze({
     hookRunnerRel: null,
     skillName: "unity-pool",
     skillSrcRel: "plugins/unity-pool/skills/unity-pool",
+  },
+  "agent-flow": {
+    id: "agent-flow",
+    mcpName: "agent-flow-mcp",
+    mcpEntryRel: "plugins/agent-flow/mcp-server.mjs",
+    hookRunnerRel: null,
+    skillName: "agent-flow",
+    skillSrcRel: "plugins/agent-flow/skills/agent-flow",
+    codexEnvVars: ["AGENT_FLOW_HOME", "AGENT_FLOW_STATE_DIR"],
   },
 });
 
@@ -116,7 +126,7 @@ function detectHosts({ homeDir, clis, requestedHosts = "auto" }) {
 
 function resolveSelectedPlugins(rawPlugins = "all") {
   const val = String(rawPlugins || "all").trim().toLowerCase();
-  if (!val || val === "all") return ["agent-dispatch", "unity-pool"];
+  if (!val || val === "all") return ["agent-dispatch", "unity-pool", "agent-flow"];
   const list = val
     .split(",")
     .map((s) => s.trim())
@@ -149,55 +159,119 @@ function escapeTomlString(s) {
   return String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
-function upsertCodexTomlMcp(tomlText, serverName, command, args) {
-  const headerRe = new RegExp(`^\\[mcp_servers\\.(?:"${serverName}"|${serverName})\\]\\s*$`);
-  const sectionStartRe = /^\[.*\]\s*$/;
+const TOML_SECTION_START_RE =
+  /^\[\[?(?:[^\]"'#]|'[^']*'|"(?:\\.|[^"\\])*")+\]\]?\s*(?:#.*)?$/;
+
+function updateMultilineDelimiter(line, currentDelim) {
+  let delim = currentDelim;
+  let i = 0;
+  while (i < line.length) {
+    if (delim === null) {
+      const ch = line[i];
+      if (ch === "#") break;
+      if (ch === '"' && line.slice(i, i + 3) === '"""') {
+        delim = '"""';
+        i += 3;
+        continue;
+      }
+      if (ch === "'" && line.slice(i, i + 3) === "'''") {
+        delim = "'''";
+        i += 3;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        while (i < line.length) {
+          if (line[i] === "\\") {
+            i += 2;
+            continue;
+          }
+          if (line[i] === '"') {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (ch === "'") {
+        i++;
+        while (i < line.length && line[i] !== "'") i++;
+        if (i < line.length) i++;
+        continue;
+      }
+      i++;
+    } else if (delim === '"""') {
+      if (line[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (line.slice(i, i + 3) === '"""') {
+        delim = null;
+        i += 3;
+        continue;
+      }
+      i++;
+    } else {
+      if (line.slice(i, i + 3) === "'''") {
+        delim = null;
+        i += 3;
+        continue;
+      }
+      i++;
+    }
+  }
+  return delim;
+}
+
+function stripCodexTomlMcpSection(tomlText, serverName) {
+  const headerRe = new RegExp(
+    `^\\[mcp_servers\\.(?:"${serverName}"|'${serverName}'|${serverName})\\]\\s*(?:#.*)?$`
+  );
   const lines = String(tomlText || "").split(/\r?\n/);
 
   const out = [];
   let skipping = false;
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (headerRe.test(trimmed)) {
-      skipping = true;
-      continue;
-    }
-    if (skipping && sectionStartRe.test(trimmed)) {
-      skipping = false;
-    }
-    if (!skipping) out.push(lines[i]);
-  }
+  let removed = false;
+  let multilineDelim = null;
 
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (multilineDelim === null) {
+      if (headerRe.test(trimmed)) {
+        skipping = true;
+        removed = true;
+        continue;
+      }
+      if (skipping && TOML_SECTION_START_RE.test(trimmed)) {
+        skipping = false;
+      }
+    }
+    multilineDelim = updateMultilineDelimiter(rawLine, multilineDelim);
+    if (!skipping) out.push(rawLine);
+  }
+  return { out, removed };
+}
+
+function upsertCodexTomlMcp(tomlText, serverName, command, args, { envVars = [] } = {}) {
+  const { out } = stripCodexTomlMcpSection(tomlText, serverName);
   while (out.length > 0 && out[out.length - 1].trim() === "") out.pop();
   const formattedArgs = args.map((a) => `"${escapeTomlString(a)}"`).join(", ");
   if (out.length > 0) out.push("");
   out.push(`[mcp_servers.${serverName}]`);
   out.push(`command = "${escapeTomlString(command)}"`);
   out.push(`args = [${formattedArgs}]`);
+  if (Array.isArray(envVars) && envVars.length > 0) {
+    const formattedEnvVars = envVars.map((v) => `"${escapeTomlString(v)}"`).join(", ");
+    out.push(`env_vars = [${formattedEnvVars}]`);
+  }
   out.push("");
   return out.join("\n");
 }
 
 function removeCodexTomlMcp(tomlText, serverName) {
-  const headerRe = new RegExp(`^\\[mcp_servers\\.(?:"${serverName}"|${serverName})\\]\\s*$`);
-  const sectionStartRe = /^\[.*\]\s*$/;
-  const lines = String(tomlText || "").split(/\r?\n/);
-
-  const out = [];
-  let skipping = false;
-  let removed = false;
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (headerRe.test(trimmed)) {
-      skipping = true;
-      removed = true;
-      continue;
-    }
-    if (skipping && sectionStartRe.test(trimmed)) {
-      skipping = false;
-    }
-    if (!skipping) out.push(lines[i]);
-  }
+  const { out, removed } = stripCodexTomlMcpSection(tomlText, serverName);
   while (out.length > 0 && out[out.length - 1].trim() === "") out.pop();
   return { text: out.length > 0 ? `${out.join("\n")}\n` : "", removed };
 }
@@ -415,7 +489,7 @@ export function runInstaller(opts = {}) {
       mcpRegistered: {
         antigravity: Object.keys(antigravityMcp.mcpServers || {}).filter((k) => k.endsWith("-mcp")),
         claude: Object.keys(claudeMcp.mcpServers || {}).filter((k) => k.endsWith("-mcp")),
-        codex: ["agent-dispatch-mcp", "unity-pool-mcp"].filter((k) =>
+        codex: ["agent-dispatch-mcp", "unity-pool-mcp", "agent-flow-mcp"].filter((k) =>
           new RegExp(`\\[mcp_servers\\.(?:"${k}"|${k})\\]`).test(codexToml)
         ),
       },
@@ -539,7 +613,8 @@ export function runInstaller(opts = {}) {
     if (hosts.includes("codex")) {
       const codexTomlPath = path.join(homeDir, ".codex", "config.toml");
       const cur = fs.existsSync(codexTomlPath) ? fs.readFileSync(codexTomlPath, "utf8") : "";
-      const next = upsertCodexTomlMcp(cur, p.mcpName, "node", [mcpAbs]);
+      const envVars = Array.isArray(p.codexEnvVars) ? p.codexEnvVars : [];
+      const next = upsertCodexTomlMcp(cur, p.mcpName, "node", [mcpAbs], { envVars });
       if (!dryRun) {
         fs.mkdirSync(path.dirname(codexTomlPath), { recursive: true });
         fs.writeFileSync(codexTomlPath, next, "utf8");

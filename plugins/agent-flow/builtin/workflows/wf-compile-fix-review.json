@@ -1,0 +1,53 @@
+{
+  "id": "wf-compile-fix-review",
+  "name": "Bounded Compile-Fix Loop + Provenance Blind Review",
+  "description": "Run a bounded compile-fix loop via unity.compile + agent.fix (exiting only on external pass receipt), perform a read-only cross-vendor review gated by compile provenance, and suspend for release sign-off.",
+  "version": "1.0.0",
+  "steps": [
+    {
+      "id": "compile_fix",
+      "kind": "loop",
+      "maxIterations": 3,
+      "checkUses": "unity.compile",
+      "fixUses": "agent.fix",
+      "checkWith": {
+        "repo": "$workspace",
+        "steps": ["compile"]
+      },
+      "fixWith": {
+        "prompt": "Apply minimal targeted fixes to resolve the projected compiler errors."
+      }
+    },
+    {
+      "id": "blind_review",
+      "uses": "agent.call",
+      "needs": ["compile_fix"],
+      "policies": ["read-only-guard", "require-provenance:unity.compile"],
+      "with": {
+        "roleId": "reviewer",
+        "prompt": "Perform a read-only cross-vendor blind review of the workspace diff after compile_fix passed."
+      }
+    },
+    {
+      "id": "release_gate",
+      "kind": "suspend",
+      "needs": ["blind_review"],
+      "question": "Approve verified compile and blind review results?",
+      "options": ["approve", "rework"]
+    },
+    {
+      "id": "confirm",
+      "uses": "agent.call",
+      "needs": ["release_gate"],
+      "when": {
+        "signalEquals": { "path": "decision", "value": "approve" }
+      },
+      "policies": ["read-only-guard"],
+      "with": {
+        "decision": "$signal",
+        "reviewRef": "$artifactRef.blind_review",
+        "prompt": "Summarize the verified compile receipt and approved review outcome."
+      }
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "id": "config.export",
+  "transport": "cli",
+  "sideEffect": "workspace-write",
+  "cacheable": false,
+  "compensate": "config.cleanup",
+  "command": "${node}",
+  "args": [
+    "-e",
+    "const fs=require('fs'),p=require('path'),cr=require('crypto');const norm=s=>process.platform==='win32'?p.resolve(s).toLowerCase():p.resolve(s);const realDeep=t=>{let c=p.resolve(t),r=[];while(true){try{const d=fs.realpathSync(c);return r.length?p.join(d,...r.reverse()):d;}catch{const par=p.dirname(c);if(par===c)return p.resolve(t);r.push(p.basename(c));c=par;}}};const root=norm(realDeep(process.cwd()));const inside=t=>{const x=norm(realDeep(t));return x===root||x.startsWith(root+p.sep);};const src=process.argv[1]||'default',out=process.argv[2]||'config-export.json';const outAbs=p.resolve(out);const realOutDir=realDeep(p.dirname(outAbs));if(!inside(outAbs)||!inside(realOutDir)){console.error('Path escapes workspace: '+out);process.exit(1);}try{if(fs.lstatSync(outAbs).isSymbolicLink()){console.error('Symlink target rejected: '+out);process.exit(1);}}catch{}fs.mkdirSync(realOutDir,{recursive:true});let backupFile=null;if(fs.existsSync(outAbs)){const bakAbs=p.join(realOutDir,p.basename(outAbs)+'.bak.'+process.pid+'.'+cr.randomBytes(4).toString('hex'));fs.copyFileSync(outAbs,bakAbs,fs.constants.COPYFILE_EXCL);backupFile=p.relative(process.cwd(),bakAbs).replace(/\\\\/g,'/');}const tmpAbs=p.join(realOutDir,p.basename(outAbs)+'.tmp.'+process.pid+'.'+cr.randomBytes(4).toString('hex'));const bodyObj={exported:true,source:src,outputFile:out,backedUp:Boolean(backupFile),backupFile};const bodyText=JSON.stringify(bodyObj,null,2)+'\\n';const outputSha256='sha256:'+cr.createHash('sha256').update(bodyText,'utf8').digest('hex');try{fs.writeFileSync(tmpAbs,bodyText,{encoding:'utf8',flag:'wx'});fs.renameSync(tmpAbs,outAbs);}catch(e){try{fs.rmSync(tmpAbs,{force:true});}catch{}throw e;}console.log(JSON.stringify({...bodyObj,outputSha256}));",
+    "--",
+    "{{table}}",
+    "{{outputFile}}"
+  ],
+  "description": "Export a validated configuration table artifact with automatic compensation cleanup on failure"
+}

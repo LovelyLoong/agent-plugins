@@ -1,0 +1,6 @@
+{
+  "unity-pool-mcp": {
+    "command": "${node}",
+    "args": ["../../unity-pool/mcp-server.mjs"]
+  }
+}
