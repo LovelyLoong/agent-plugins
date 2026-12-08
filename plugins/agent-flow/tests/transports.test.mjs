@@ -12,6 +12,7 @@ import { executeTransport, SUPPORTED_TRANSPORTS } from "../transports/index.mjs"
 import { callStdioMcpTool } from "../transports/mcp.mjs";
 import { runStandaloneAsk } from "../../agent-dispatch/dispatcher/dispatcher.mjs";
 import { AgyCliDriver } from "../../agent-dispatch/dispatcher/drivers/agy-cli.mjs";
+import { ClaudeCliDriver } from "../../agent-dispatch/dispatcher/drivers/claude-cli.mjs";
 import { CodexCliDriver } from "../../agent-dispatch/dispatcher/drivers/codex-cli.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -855,6 +856,62 @@ describe("transports/agent", () => {
     assert.ok(
       codexCmd.rawArgs.includes('mcp_servers.agent-flow-mcp.env_vars=["AGENT_FLOW_HOME","AGENT_FLOW_STATE_DIR"]')
     );
+  });
+
+  it("grants the lease gateway tool to Claude Code (plan mode blocks every MCP call, so read-only leases use dontAsk)", () => {
+    const allowedMcpTools = ["agent-flow-mcp/flow_invoke_tool"];
+    const token = "fls.run_01.aabbccddeeff001122334455";
+    const flagValue = (args, flag) => {
+      const idx = args.indexOf(flag);
+      return idx >= 0 ? args[idx + 1] : undefined;
+    };
+    const target = { provider: "claude", model: "claude-haiku-5-5" };
+    const readOnly = { isolation: { mode: "read-only" } };
+    const sharedWrite = { isolation: { mode: "shared-write" } };
+
+    const leasedReadOnly = ClaudeCliDriver.buildCommand({
+      target,
+      dispatchAction: readOnly,
+      promptText: `Use flow_invoke_tool with ${token}`,
+      allowedMcpTools,
+    });
+    assert.equal(flagValue(leasedReadOnly.rawArgs, "--permission-mode"), "dontAsk");
+    assert.equal(flagValue(leasedReadOnly.rawArgs, "--allowedTools"), "mcp__agent-flow-mcp__flow_invoke_tool");
+    assert.equal(leasedReadOnly.rawArgs.join(" ").includes(token), false);
+    assert.ok(leasedReadOnly.stdinText.includes(token));
+
+    const plainReadOnly = ClaudeCliDriver.buildCommand({ target, dispatchAction: readOnly, promptText: "Review" });
+    assert.equal(flagValue(plainReadOnly.rawArgs, "--permission-mode"), "plan");
+    assert.equal(plainReadOnly.rawArgs.includes("--allowedTools"), false);
+
+    const leasedWrite = ClaudeCliDriver.buildCommand({
+      target,
+      dispatchAction: sharedWrite,
+      promptText: "Fix",
+      allowedMcpTools,
+    });
+    assert.equal(flagValue(leasedWrite.rawArgs, "--permission-mode"), "acceptEdits");
+    assert.equal(flagValue(leasedWrite.rawArgs, "--allowedTools"), "mcp__agent-flow-mcp__flow_invoke_tool");
+
+    const leasedResume = ClaudeCliDriver.buildResumeCommand({
+      target,
+      dispatchAction: readOnly,
+      sessionId: "sess-1",
+      followUpPrompt: "Continue",
+      allowedMcpTools,
+    });
+    assert.equal(flagValue(leasedResume.rawArgs, "--permission-mode"), "dontAsk");
+    assert.equal(flagValue(leasedResume.rawArgs, "--allowedTools"), "mcp__agent-flow-mcp__flow_invoke_tool");
+    assert.equal(flagValue(leasedResume.rawArgs, "--resume"), "sess-1");
+
+    const malformed = ClaudeCliDriver.buildCommand({
+      target,
+      dispatchAction: readOnly,
+      promptText: "Review",
+      allowedMcpTools: ["no-slash", "/tool", "server/", "bad server/tool", "srv/to;ol"],
+    });
+    assert.equal(flagValue(malformed.rawArgs, "--permission-mode"), "plan");
+    assert.equal(malformed.rawArgs.includes("--allowedTools"), false);
   });
 
   it("redacts lease bearer token from persisted prompt.md while delivering raw token to driver (#2)", async () => {

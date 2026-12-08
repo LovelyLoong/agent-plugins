@@ -2,10 +2,15 @@
  * Claude Code CLI Provider Driver (claude-cli).
  *
  * Official Claude Code stream-json protocol:
- *   - Initial: `claude -p --output-format stream-json --verbose --permission-mode <plan|acceptEdits> ...` (stdinText)
+ *   - Initial: `claude -p --output-format stream-json --verbose --permission-mode <plan|dontAsk|acceptEdits> ...` (stdinText)
  *   - Resume:  adds `--resume <sessionId>` (stdinText)
  *   - extraDirs: each directory is passed as `--add-dir <dir>` (read access in plan mode, read/edit
  *     access in acceptEdits mode; without it Read/Glob outside the workspace are permission-denied).
+ *   - allowedMcpTools (`<server>/<tool>`): granted as `--allowedTools mcp__<server>__<tool>`. Claude Code
+ *     refuses every MCP call in plan mode, even allowlisted ones, so a read-only call that carries
+ *     allowed MCP tools runs in dontAsk mode instead: read-only tools and the granted MCP tools work,
+ *     anything that would need a permission prompt (Edit, Write, Bash, ...) is denied. MCP servers
+ *     inherit this process's environment, so mcpEnvVars needs no Claude-specific flag.
  *   - Always spawns with shell: false via buildDirectSpawnSpec (unwraps npm .cmd shims directly to Node).
  *   - Parses system/init, assistant tool_use (omits toolError; AskUserQuestion -> needs_input),
  *     user tool_result (boolean toolError), structured error payloads, and result (preferring structured_output).
@@ -37,16 +42,37 @@ function buildCleanChildEnv(env, extra = null) {
   return merged;
 }
 
-function resolvePermissionMode(target, dispatchAction) {
+const MCP_NAME_PART_RE = /^[A-Za-z0-9_-]+$/;
+
+function buildMcpToolNames(allowedMcpTools) {
+  const names = [];
+  for (const entry of Array.isArray(allowedMcpTools) ? allowedMcpTools : []) {
+    const str = String(entry || "").trim();
+    const slash = str.indexOf("/");
+    if (slash <= 0 || slash === str.length - 1) continue;
+    const server = str.slice(0, slash).trim();
+    const tool = str.slice(slash + 1).trim();
+    if (!MCP_NAME_PART_RE.test(server) || !MCP_NAME_PART_RE.test(tool)) continue;
+    names.push(`mcp__${server}__${tool}`);
+  }
+  return names;
+}
+
+function resolvePermissionMode(target, dispatchAction, mcpToolNames = []) {
   const isoMode = dispatchAction?.isolation?.mode || "read-only";
   if (isoMode === "read-only") {
-    return "plan";
+    return mcpToolNames.length > 0 ? "dontAsk" : "plan";
   }
   const explicit = target?.options?.permissionMode;
   if (explicit && String(explicit).trim().length > 0) {
     return String(explicit).trim();
   }
   return "acceptEdits";
+}
+
+function buildAllowedToolsArgs(mcpToolNames) {
+  // One comma-joined value: --allowedTools is variadic and would swallow a following positional.
+  return mcpToolNames.length > 0 ? ["--allowedTools", mcpToolNames.join(",")] : [];
 }
 
 function buildExtraDirArgs(extraDirs) {
@@ -103,11 +129,13 @@ function buildCommand({
   workspaceRoot = process.cwd(),
   persistSession = true,
   extraDirs = [],
+  allowedMcpTools = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
   const bin = probed.bin || (process.platform === "win32" ? "claude.cmd" : "claude");
-  const permMode = resolvePermissionMode(target, dispatchAction);
+  const mcpToolNames = buildMcpToolNames(allowedMcpTools);
+  const permMode = resolvePermissionMode(target, dispatchAction, mcpToolNames);
   const effort = resolveEffort(target);
   const schemaJsonInline = resolveInlineSchema(outputSchemaPath, dispatchAction);
 
@@ -118,6 +146,7 @@ function buildCommand({
     "--verbose",
     "--permission-mode",
     permMode,
+    ...buildAllowedToolsArgs(mcpToolNames),
     ...(persistSession === false ? ["--no-session-persistence"] : []),
     ...(target?.model ? ["--model", String(target.model)] : []),
     ...(effort ? ["--effort", String(effort)] : []),
@@ -147,11 +176,13 @@ function buildResumeCommand({
   promptFilePath: _promptFilePath = null,
   workspaceRoot = process.cwd(),
   extraDirs = [],
+  allowedMcpTools = [],
   env = process.env,
 } = {}) {
   const probed = probe(env);
   const bin = probed.bin || (process.platform === "win32" ? "claude.cmd" : "claude");
-  const permMode = resolvePermissionMode(target, dispatchAction);
+  const mcpToolNames = buildMcpToolNames(allowedMcpTools);
+  const permMode = resolvePermissionMode(target, dispatchAction, mcpToolNames);
   const effort = resolveEffort(target);
   const schemaJsonInline = resolveInlineSchema(outputSchemaPath, dispatchAction);
 
@@ -162,6 +193,7 @@ function buildResumeCommand({
     "--verbose",
     "--permission-mode",
     permMode,
+    ...buildAllowedToolsArgs(mcpToolNames),
     ...(target?.model ? ["--model", String(target.model)] : []),
     ...(effort ? ["--effort", String(effort)] : []),
     ...(schemaJsonInline ? ["--json-schema", schemaJsonInline] : []),

@@ -224,6 +224,14 @@ To let an `agent` step run tightly bounded tools without exposing arbitrary shel
 3. The agent calls `flow_invoke_tool({ leaseToken, actionId, input })`. Every invocation is allowlist-checked, call-budget-enforced, logged to the durable event log (`gateway.invoke`), and wrapped by `read-only-guard` and `compensate` hooks.
 4. The lease is revoked automatically in `finally` as soon as the step exits.
 
+The dispatched CLI must have `agent-flow-mcp` registered (`scripts/install.mjs` does this) and is granted only `flow_invoke_tool`:
+
+| CLI | How the tool is granted |
+|---|---|
+| Codex CLI | `approval_mode="approve"` for that one tool, plus `env_vars` so the server sees `AGENT_FLOW_HOME` / `AGENT_FLOW_STATE_DIR` |
+| Antigravity | a `--settings` permission allow rule for that one tool |
+| Claude Code | `--allowedTools mcp__agent-flow-mcp__flow_invoke_tool`. Claude Code blocks every MCP call in `plan` mode, so a read-only step that holds a lease runs in `dontAsk` mode instead: read-only tools and the granted tool work, edits and shell commands are denied. MCP servers inherit the environment, so no env forwarding is needed. |
+
 ---
 
 ## 6 Built-In Evidence-Only Policies & `compensate` Hooks
