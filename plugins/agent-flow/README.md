@@ -230,6 +230,7 @@ The dispatched CLI must have `agent-flow-mcp` registered (`scripts/install.mjs` 
 |---|---|
 | Codex CLI | `approval_mode="approve"` for that one tool, plus `env_vars` so the server sees `AGENT_FLOW_HOME` / `AGENT_FLOW_STATE_DIR` |
 | Antigravity | a `--settings` permission allow rule for that one tool |
+| Gemini CLI | not granted yet: its driver ignores the allowlist, so route steps with `allowedTools` to one of the CLIs above |
 | Claude Code | `--allowedTools mcp__agent-flow-mcp__flow_invoke_tool`. Claude Code blocks every MCP call in `plan` mode, so a read-only step that holds a lease runs in `dontAsk` mode instead: read-only tools and the granted tool work, and anything that would need a permission prompt is denied. Because `dontAsk` still honors settings allow rules, `Edit`, `Write` and `NotebookEdit` are also passed as `--disallowedTools`; a shell command runs only if it is read-only or pre-approved by settings, and the built-in read-only workspace check still fails the step if anything changed. MCP servers inherit the environment, so no env forwarding is needed. |
 
 ---
@@ -260,7 +261,7 @@ All 3 built-in starter templates are **experimental and strictly manual-only (`t
 
 | Workflow ID | Trigger Mode | Summary |
 |---|---|---|
-| `wf-multi-plan` | `manual` *(experimental)* | 3-model parallel divergence (`forEach`) -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize |
+| `wf-multi-plan` | `manual` *(experimental)* | 3-perspective parallel divergence (`forEach` over minimal-kernel / adversarial-security / extensibility-ergonomics, all on the `deep-reasoning` tier model, so one model unless you give each item its own target) -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize |
 | `wf-compile-fix-review` | `manual` *(experimental)* | Bounded `unity.compile` + `agent.fix` loop -> provenance-gated read-only blind review -> `suspend` release gate -> summary |
 | `wf-config-table` | `manual` *(experimental)* | `config.validate` -> `config.export` (with `config.cleanup` compensation) -> `unity.compile` (`require-pass-receipt`) -> `suspend` sign-off -> summary |
 

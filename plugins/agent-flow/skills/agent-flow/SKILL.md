@@ -50,7 +50,7 @@ Whenever the user describes a workflow in natural language, follow this exact 6-
    - `cli`: local binaries, scripts, build/lint tools (`shell: false`, per-arg `{{var}}` interpolation)
    - `mcp`: any stdio JSON-RPC 2.0 MCP server (`serverRef` or inline `server` + `tool`)
    - `http`: REST/webhook endpoints (`${env.VAR}` secret substitution with strict receipt redaction)
-   - `agent`: heterogeneous LLM calls via `agent-dispatch` (supports `allowedTools` for Scoped Capability Gateway)
+   - `agent`: heterogeneous LLM calls via `agent-dispatch` (supports `allowedTools` for Scoped Capability Gateway on Codex CLI, Claude Code, and Antigravity; not Gemini CLI yet)
    - `module`: local ESM `.mjs` transform escape hatch (e.g. `mod.anonymize`)
    - `composite`: nested sub-workflow composition with cycle and `maxDepth` protection
 
@@ -175,6 +175,6 @@ All 3 built-in starter templates declare `"triggerMode": "manual"` and are **exp
 - **NEVER** auto-trigger these templates proactively from semantic intent, and **NEVER** wire them into automatic hooks or rules without explicit user opt-in.
 - You may safely inspect (`flow_list_workflows`, `flow_validate`) or dry-run test them at zero token cost (`flow_test` / `agent-flow test --mock`) when requested:
 
-- **`wf-multi-plan`** (`triggerMode: "manual"`, experimental): 3-model parallel divergence -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize.
+- **`wf-multi-plan`** (`triggerMode: "manual"`, experimental): 3-perspective parallel divergence (minimal-kernel / adversarial-security / extensibility-ergonomics, all on the `deep-reasoning` tier model) -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize.
 - **`wf-compile-fix-review`** (`triggerMode: "manual"`, experimental): Bounded `unity.compile` + `agent.fix` loop -> provenance-gated read-only blind review -> `suspend` release gate -> summary.
 - **`wf-config-table`** (`triggerMode: "manual"`, experimental): `config.validate` -> `config.export` (with `config.cleanup` compensation) -> `unity.compile` (`require-pass-receipt`) -> `suspend` sign-off -> summary.

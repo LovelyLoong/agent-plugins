@@ -1,7 +1,7 @@
 {
   "id": "wf-multi-plan",
-  "name": "Multi-Model Blind Plan & Decision Handoff",
-  "description": "[Manual-only / Experimental] Fan out planning across multiple heterogeneous models, blind-anonymize proposals into Proposal A/B/C, synthesize options, suspend with a <=2KB HandoffCapsule for human choice, and finalize with CAS 0-rerun resume.",
+  "name": "Multi-Perspective Blind Plan & Decision Handoff",
+  "description": "[Manual-only / Experimental] Fan out planning across three perspectives (minimal kernel, adversarial security, extensibility) on the deep-reasoning tier model, blind-anonymize proposals into Proposal A/B/C, synthesize options, suspend with a <=2KB HandoffCapsule for human choice, and finalize with CAS 0-rerun resume.",
   "version": "1.0.0",
   "triggerMode": "manual",
   "policies": ["read-only-guard"],
