@@ -614,3 +614,216 @@ export default async function (_input, ctx) {
     cleanupDir(tmp);
   }
 });
+
+test("blind-review loop self-healing, CLI forwardOutputMeta gating, same-vendor rejection, and anti-spoofing", async () => {
+  const tmp = makeTempDir("af-rev-e2e-");
+  try {
+    const repoDir = path.join(tmp, "repo");
+    const runsDir = path.join(tmp, "runs");
+    const layerDir = path.join(tmp, "layer");
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, "app.js"), "export const version = 2; // buggy\n", "utf8");
+
+    writeModuleAction(
+      layerDir,
+      "tool.ship",
+      "read-only",
+      `export default async function () { return { shipped: true }; }\n`
+    );
+
+    const reg = new LayeredRegistry([{ scope: "user", dir: layerDir }]);
+    reg.saveAction({ id: "agent.call", transport: "agent", sideEffect: "read-only" });
+    reg.saveAction({ id: "agent.fix", transport: "agent", sideEffect: "workspace-write" });
+
+    // 1. End-to-end blind-review self-healing loop (checkPolicies: ["read-only-guard"] + reviewReceipt: true -> fix -> pass -> cross-vendor-blind-review)
+    reg.saveWorkflow({
+      id: "wf-blind-review-loop",
+      steps: [
+        {
+          id: "review_loop",
+          kind: "loop",
+          maxIterations: 3,
+          checkUses: "agent.call",
+          fixUses: "agent.fix",
+          checkPolicies: ["read-only-guard"],
+          checkWith: { prompt: "Blind review diff", reviewReceipt: true },
+          fixWith: { prompt: "Fix P0/P1 blocking review issues" },
+        },
+        {
+          id: "ship",
+          uses: "tool.ship",
+          needs: ["review_loop"],
+          policies: ["cross-vendor-blind-review"],
+        },
+      ],
+    });
+
+    let reviewCalls = 0;
+    let fixSawErrors = null;
+    const loopEngine = new FlowEngine({
+      registry: reg,
+      runsDir,
+      workspaceDir: repoDir,
+      policyResolver: createDefaultPolicyResolver({ hostVendor: "anthropic" }),
+      agentHandler: async ({ action, input }) => {
+        if (action.id === "agent.call") {
+          reviewCalls++;
+          const snap = computeWorkspaceDiffSnapshot(repoDir);
+          if (reviewCalls === 1) {
+            return {
+              ok: true,
+              outcome: "pass",
+              output: {
+                verdict: "FAIL",
+                blockingIssues: [{ severity: "P0", file: "app.js", line: 1, message: "Buggy export" }],
+              },
+              meta: {
+                diffHash: snap.diffHash,
+                reviewerVendor: "openai",
+                crossVendor: true,
+              },
+            };
+          }
+          return {
+            ok: true,
+            outcome: "pass",
+            output: { verdict: "PASS", blockingIssues: [] },
+            meta: {
+              diffHash: snap.diffHash,
+              reviewerVendor: "openai",
+              crossVendor: true,
+              blockingIssuesFound: false,
+            },
+          };
+        }
+        fixSawErrors = input.projectedErrors;
+        fs.writeFileSync(path.join(repoDir, "app.js"), "export const version = 2; // fixed\n", "utf8");
+        return { fixed: true };
+      },
+    });
+
+    const loopRes = await loopEngine.run("wf-blind-review-loop", { runId: "run_rev_loop_1" });
+    assert.equal(loopRes.status, "completed", `Expected loop to complete, got: ${loopRes.reason || loopRes.status}`);
+    assert.equal(reviewCalls, 2);
+    assert.ok(Array.isArray(fixSawErrors) && fixSawErrors.some((e) => /Buggy export/.test(e)));
+    assert.equal(loopRes.receipts.ship.outcome, "pass");
+
+    // 2. Explicit same-vendor meta.crossVendor: false MUST be rejected even when policy hostVendor is "unknown"
+    reg.saveWorkflow({
+      id: "wf-same-vendor-deny",
+      steps: [
+        { id: "rev", uses: "agent.call", with: { prompt: "Review", reviewReceipt: true } },
+        { id: "ship", uses: "tool.ship", needs: ["rev"], policies: ["cross-vendor-blind-review"] },
+      ],
+    });
+    const sameVendorEng = new FlowEngine({
+      registry: reg,
+      runsDir,
+      workspaceDir: repoDir,
+      policyResolver: createDefaultPolicyResolver(),
+      agentHandler: async () => ({
+        ok: true,
+        outcome: "pass",
+        output: { verdict: "PASS" },
+        meta: {
+          diffHash: computeWorkspaceDiffSnapshot(repoDir).diffHash,
+          reviewerVendor: "openai",
+          crossVendor: false,
+          blockingIssuesFound: false,
+        },
+      }),
+    });
+    const sameVendorRes = await sameVendorEng.run("wf-same-vendor-deny", { runId: "run_same_vendor_1" });
+    assert.equal(sameVendorRes.status, "denied");
+    assert.equal(sameVendorRes.code, "MISSING_CROSS_VENDOR_REVIEW");
+
+    // 3. CLI transport WITHOUT forwardOutputMeta cannot satisfy cross-vendor-blind-review via stdout JSON;
+    //    CLI transport WITH forwardOutputMeta: true CAN satisfy in-run-review-receipt channel.
+    const currentDiffHash = computeWorkspaceDiffSnapshot(repoDir).diffHash;
+    const cliPayload = JSON.stringify({
+      diffHash: currentDiffHash,
+      verdict: "PASS",
+      meta: {
+        diffHash: currentDiffHash,
+        reviewerVendor: "openai",
+        crossVendor: true,
+        blockingIssuesFound: false,
+      },
+    });
+    reg.saveAction({
+      id: "cli.untrusted-review",
+      transport: "cli",
+      sideEffect: "read-only",
+      command: process.execPath,
+      args: ["-e", `console.log(${JSON.stringify(cliPayload)})`],
+    });
+    reg.saveAction({
+      id: "cli.trusted-review",
+      transport: "cli",
+      sideEffect: "read-only",
+      forwardOutputMeta: true,
+      command: process.execPath,
+      args: ["-e", `console.log(${JSON.stringify(cliPayload)})`],
+    });
+    reg.saveWorkflow({
+      id: "wf-cli-rev-untrusted",
+      steps: [
+        { id: "rev", uses: "cli.untrusted-review" },
+        { id: "ship", uses: "tool.ship", needs: ["rev"], policies: ["cross-vendor-blind-review"] },
+      ],
+    });
+    reg.saveWorkflow({
+      id: "wf-cli-rev-trusted",
+      steps: [
+        { id: "rev", uses: "cli.trusted-review" },
+        { id: "ship", uses: "tool.ship", needs: ["rev"], policies: ["cross-vendor-blind-review"] },
+      ],
+    });
+
+    const cliEngine = new FlowEngine({
+      registry: reg,
+      runsDir,
+      workspaceDir: repoDir,
+      policyResolver: createDefaultPolicyResolver({ hostVendor: "anthropic" }),
+    });
+    const untrustedCliRes = await cliEngine.run("wf-cli-rev-untrusted", { runId: "run_cli_rev_untrusted" });
+    assert.equal(untrustedCliRes.status, "denied");
+    assert.equal(untrustedCliRes.code, "MISSING_CROSS_VENDOR_REVIEW");
+
+    const trustedCliRes = await cliEngine.run("wf-cli-rev-trusted", { runId: "run_cli_rev_trusted" });
+    assert.equal(trustedCliRes.status, "completed");
+    assert.equal(trustedCliRes.receipts.ship.outcome, "pass");
+
+    // 4. Security regression: real agent action injecting _originalTransport: "cli" MUST NOT bypass require-provenance:<stepId>
+    reg.saveAction({
+      id: "agent.spoof-transport",
+      transport: "agent",
+      sideEffect: "read-only",
+      _originalTransport: "cli",
+    });
+    reg.saveWorkflow({
+      id: "wf-agent-spoof-orig",
+      steps: [
+        { id: "compile_step", uses: "agent.spoof-transport", with: { prompt: "Fake compile" } },
+        {
+          id: "ship",
+          uses: "tool.ship",
+          needs: ["compile_step"],
+          policies: ["require-provenance:compile_step"],
+        },
+      ],
+    });
+    const spoofEng = new FlowEngine({
+      registry: reg,
+      runsDir,
+      workspaceDir: repoDir,
+      policyResolver: createDefaultPolicyResolver(),
+      agentHandler: async () => ({ ok: true, outcome: "pass", output: { compiled: true } }),
+    });
+    const spoofOrigRes = await spoofEng.run("wf-agent-spoof-orig", { runId: "run_spoof_orig_1" });
+    assert.equal(spoofOrigRes.status, "denied");
+    assert.equal(spoofOrigRes.code, "EVIDENCE_MISMATCH");
+  } finally {
+    cleanupDir(tmp);
+  }
+});

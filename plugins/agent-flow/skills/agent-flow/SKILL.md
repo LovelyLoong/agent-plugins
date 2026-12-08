@@ -47,10 +47,10 @@ Whenever the user describes a workflow in natural language, follow this exact 6-
 
 2. **Register any missing third-party tool via `flow_save_action`**
    Any external tool fits one of the **6 open-ended protocol-family transports** — zero engine changes required:
-   - `cli`: local binaries, scripts, build/lint tools (`shell: false`, per-arg `{{var}}` interpolation)
-   - `mcp`: any stdio JSON-RPC 2.0 MCP server (`serverRef` or inline `server` + `tool`)
+   - `cli`: local binaries, scripts, build/lint tools (`shell: false`, per-arg `{{var}}` interpolation; opt-in `forwardOutputMeta: true | string[]` on Action manifest to forward safe `parsedOutput.meta` fields)
+   - `mcp`: any stdio JSON-RPC 2.0 MCP server (`serverRef` — built-ins include `unity-pool-mcp` and `agent-dispatch-mcp` — or inline `server` + `tool`)
    - `http`: REST/webhook endpoints (`${env.VAR}` secret substitution with strict receipt redaction)
-   - `agent`: heterogeneous LLM calls via `agent-dispatch` (supports `allowedTools` for Scoped Capability Gateway on Codex CLI, Claude Code, and Antigravity; not Gemini CLI yet)
+   - `agent`: heterogeneous LLM calls via `agent-dispatch` (supports `allowedTools` for Scoped Capability Gateway on Codex CLI, Claude Code, and Antigravity; not Gemini CLI yet; plus opt-in `reviewReceipt: true` and `enforceVerdict` for `cross-vendor-blind-review` and loop self-healing)
    - `module`: local ESM `.mjs` transform escape hatch (e.g. `mod.anonymize`)
    - `composite`: nested sub-workflow composition with cycle and `maxDepth` protection
 
@@ -60,7 +60,7 @@ Whenever the user describes a workflow in natural language, follow this exact 6-
    Compose `steps[]` using:
    - `needs: ["step_a"]` for DAG dependencies (executed in deterministic topological order)
    - `forEach: [...]` (or `"$params.items"`) for parallel fan-out with locked blackboard writes
-   - `kind: "loop"` with `checkUses`, `fixUses`, `maxIterations` (projects only failing errors into `fixUses`; exits **only** when `checkUses` emits external `receipt.outcome === "pass"`)
+   - `kind: "loop"` with `checkUses`, `fixUses`, `maxIterations`, and optional `checkPolicies` / `fixPolicies` / `checkAllowedTools` / `fixAllowedTools` (projects only failing errors into `fixUses`; exits **only** when `checkUses` emits external `receipt.outcome === "pass"`)
    - `kind: "suspend"` with `question` and `options` (emits a `<= 2048` UTF-8 byte `HandoffCapsule v1`)
    - `when` evidence-only predicates (`{ receiptOf, outcome }`, `{ signalEquals: { path, value } }`, `{ paramTruthy }`)
    - Expressions in `with`: `$params.<path>`, `$artifact.<key>`, `$artifactRef.<key>`, `$receipt.<stepId>`, `$item`, `$index`, `$signal`, `$workspace`, `$runId`
@@ -68,7 +68,7 @@ Whenever the user describes a workflow in natural language, follow this exact 6-
 4. **Mandatory pre-flight verification (`flow_validate` + `flow_test`)**
    Before saving or running for real:
    - Run `flow_validate` to catch unknown actions, duplicate step IDs, dangling `needs`, DAG cycles, composite recursion, and literal `inputSchema` errors.
-   - Run `flow_test` (`--mock`) with sample `params`, optional `mocks` overrides, and `resumeSignals` (for `suspend` gates). This exercises the full control flow at **zero token cost** and **zero workspace writes**.
+   - Run `flow_test` (`--mock`) with sample `params`, optional `mocks` overrides (including optional `mocks["cross-vendor-blind-review"]` for external-receipt-only gates), and `resumeSignals` (for `suspend` gates). This exercises the full control flow at **zero token cost** and **zero workspace writes**.
 
 5. **Save to the right scope (3-Tier Overlay: `builtin < user < project`)**
    - **Default: `scope: "user"`** (`~/.config/agent-flow/` or `$AGENT_FLOW_HOME`) — personal, reusable across every repository, **zero git repo pollution**.
@@ -149,7 +149,7 @@ Whenever the user describes a workflow in natural language, follow this exact 6-
 
 ## 4. Evidence-Only Policies & Scoped Capability Gateway
 
-Attach policies at the workflow level (`workflow.policies[]`) or step level (`step.policies[]`):
+Attach policies at the workflow level (`workflow.policies[]`), step level (`step.policies[]`), or per loop phase (`step.checkPolicies[]` / `step.fixPolicies[]`):
 
 | Policy Spec | Enforcement | Denial Code |
 |---|---|---|

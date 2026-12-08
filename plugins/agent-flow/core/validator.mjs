@@ -254,6 +254,8 @@ export function validateWorkflow(
     stepMap.set(step.id, step);
     declarationOrder.push(step.id);
     validatePolicySpecs(step.policies, `step '${step.id}'`, policyCheckOpts, errors);
+    validatePolicySpecs(step.checkPolicies, `step '${step.id}' (checkPolicies)`, policyCheckOpts, errors);
+    validatePolicySpecs(step.fixPolicies, `step '${step.id}' (fixPolicies)`, policyCheckOpts, errors);
     if (step.when !== undefined) {
       validateWhenPredicate(step.when, step.id, errors);
     }
@@ -388,6 +390,16 @@ export function validateWorkflow(
       if (Array.isArray(step.allowedTools)) {
         for (const toolId of step.allowedTools) {
           resolveActionChecked(toolId, id, "allowedTools action");
+        }
+      }
+      if (Array.isArray(step.checkAllowedTools)) {
+        for (const toolId of step.checkAllowedTools) {
+          resolveActionChecked(toolId, id, "checkAllowedTools action");
+        }
+      }
+      if (Array.isArray(step.fixAllowedTools)) {
+        for (const toolId of step.fixAllowedTools) {
+          resolveActionChecked(toolId, id, "fixAllowedTools action");
         }
       }
     }

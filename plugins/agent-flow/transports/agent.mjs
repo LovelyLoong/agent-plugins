@@ -4,13 +4,21 @@
  * - Supports injectable `ctx.agentHandler` for deterministic unit tests and mock runs.
  * - Otherwise delegates to `runStandaloneAsk` from `../core/dispatch-bridge.mjs` with
  *   `isolationMode` derived from `action.sideEffect` (`workspace-write` -> `shared-write`,
- *   else `read-only`) and `reviewReceipt: false`.
+ *   else `read-only`), opt-in `reviewReceipt`, and optional structured review verdict evaluation.
  * - When `ctx.lease` is present (`{ token, allowedActions, maxCalls, ... }`), appends
  *   Scoped Capability Gateway instructions (`flow_invoke_tool` + `leaseToken`) to `systemPrompt`.
  */
 import os from "node:os";
 import path from "node:path";
-import { runStandaloneAsk } from "../core/dispatch-bridge.mjs";
+import {
+  computeSafeWorkspaceHash,
+  computeWorkspaceDiffSnapshot,
+  detectBlockingIssuesFromOutput,
+  extractJsonFromText,
+  inferHostVendor,
+  inferModelVendor,
+  runStandaloneAsk,
+} from "../core/dispatch-bridge.mjs";
 
 const TRANSPORT_CONTROL_KEYS = new Set([
   "prompt",
@@ -27,7 +35,15 @@ const TRANSPORT_CONTROL_KEYS = new Set([
   "extraDirs",
   "idleTimeoutMs",
   "wallTimeoutMs",
+  "reviewReceipt",
+  "enforceVerdict",
+  "hostVendor",
+  "dispatchBaseDir",
 ]);
+
+const BLOCKING_SEVERITIES = new Set(["p0", "p1", "blocking", "blocker", "critical"]);
+const EMPTY_BLOCKING_BODY_RE =
+  /^(?:none(?:\s+found)?|nil|null|n\/a|0|no\s+(?:blocking\s+)?issues?(?:\s+found)?|无|没有|未发现)[.!。，,;；\s]*$/i;
 
 const MAX_ARTIFACT_CONTENT_CHARS = 16384;
 const TRUNCATED_SUFFIX = "...[truncated]";
@@ -273,6 +289,206 @@ function normalizeHandlerResult(res, metaExtra) {
   };
 }
 
+function formatIssueEntry(item) {
+  if (typeof item === "string") return item.trim();
+  if (!item || typeof item !== "object") return String(item ?? "").trim();
+  const sev = item.severity || item.level || "";
+  const loc = item.file || item.path || item.filePath || "";
+  const line = item.line !== undefined && item.line !== null ? `:${item.line}` : "";
+  const msg =
+    item.message || item.summary || item.title || item.description || item.reason || "";
+  const prefixParts = [];
+  if (sev) prefixParts.push(`[${String(sev).toUpperCase()}]`);
+  if (loc) prefixParts.push(`${loc}${line}`);
+  const prefix = prefixParts.join(" ");
+  if (prefix && msg) return `${prefix}: ${msg}`;
+  if (msg) return String(msg);
+  if (prefix) return prefix;
+  try {
+    return JSON.stringify(item);
+  } catch {
+    return String(item);
+  }
+}
+
+function extractMarkdownBlockingLines(outputText = "") {
+  const text = String(outputText || "");
+  if (!text.trim()) return [];
+  const findings = [];
+  const lines = text.split(/\r?\n/);
+  let inBlockingSection = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const headingMatch = line.match(/^#{1,6}\s*(.+)$/);
+    if (headingMatch) {
+      inBlockingSection = /^(?:P0|P1|BLOCKING)\b/i.test(headingMatch[1].trim());
+      continue;
+    }
+    if (inBlockingSection) {
+      const stripped = line.replace(/^[-*•\d.)]+\s*/, "").trim();
+      if (stripped.length > 0 && !EMPTY_BLOCKING_BODY_RE.test(stripped)) {
+        findings.push(stripped);
+      }
+      continue;
+    }
+    const inlineMatch = line.match(
+      /^(?:[-*•]\s*)?(?:\*{0,2}\[?\s*(P0|P1|BLOCKING)\s*\]?\*{0,2})\s*[:：-]\s*(.+)$/i
+    );
+    if (!inlineMatch) continue;
+    const body = inlineMatch[2].trim();
+    if (body.length > 0 && !EMPTY_BLOCKING_BODY_RE.test(body)) {
+      findings.push(`[${inlineMatch[1].toUpperCase()}] ${body}`);
+    }
+  }
+  return findings;
+}
+
+export function evaluateReviewVerdict({
+  outputText = "",
+  parsedOutput = null,
+  guardReceipt = null,
+} = {}) {
+  let verdictObj = null;
+  if (isPlainObject(parsedOutput)) {
+    verdictObj = parsedOutput;
+  } else if (typeof outputText === "string" && outputText.trim().length > 0) {
+    const extracted = extractJsonFromText(outputText);
+    if (isPlainObject(extracted)) {
+      verdictObj = extracted;
+    }
+  }
+
+  const rawVerdict =
+    typeof verdictObj?.verdict === "string" && verdictObj.verdict.trim()
+      ? verdictObj.verdict.trim().toUpperCase()
+      : typeof verdictObj?.reviewOutcome === "string" && verdictObj.reviewOutcome.trim()
+        ? verdictObj.reviewOutcome.trim().toUpperCase()
+        : null;
+
+  const explicitFailVerdict = rawVerdict === "FAIL" || rawVerdict === "BLOCKED";
+  const explicitBlockingFlag = verdictObj?.blockingIssuesFound === true;
+  const detectedBlocking = detectBlockingIssuesFromOutput(outputText || "", verdictObj);
+  const blockingIssuesFound = Boolean(
+    guardReceipt?.blockingIssuesFound === true ||
+      explicitFailVerdict ||
+      explicitBlockingFlag ||
+      detectedBlocking
+  );
+  const failed = explicitFailVerdict || blockingIssuesFound;
+
+  const errors = [];
+  const files = [];
+  const seenFiles = new Set();
+  const addFile = (rawFile) => {
+    if (typeof rawFile !== "string") return;
+    const trimmed = rawFile.trim();
+    if (!trimmed || seenFiles.has(trimmed)) return;
+    seenFiles.add(trimmed);
+    files.push(trimmed);
+  };
+
+  if (failed) {
+    if (Array.isArray(verdictObj?.files)) {
+      for (const f of verdictObj.files) addFile(f);
+    }
+
+    const blockingIssueItems = [];
+    if (Array.isArray(verdictObj?.blockingIssues)) {
+      for (const item of verdictObj.blockingIssues) {
+        blockingIssueItems.push(item);
+      }
+    }
+    if (Array.isArray(verdictObj?.issues)) {
+      for (const item of verdictObj.issues) {
+        const sev = String(item?.severity || item?.level || "").toLowerCase();
+        if (BLOCKING_SEVERITIES.has(sev)) {
+          blockingIssueItems.push(item);
+        }
+      }
+    }
+
+    for (const item of blockingIssueItems) {
+      if (item && typeof item === "object") {
+        addFile(item.file || item.path || item.filePath);
+      }
+    }
+
+    if (Array.isArray(verdictObj?.errors) && verdictObj.errors.length > 0) {
+      for (const errItem of verdictObj.errors) {
+        const formatted = formatIssueEntry(errItem);
+        if (formatted) errors.push(formatted);
+      }
+    } else if (blockingIssueItems.length > 0) {
+      for (const item of blockingIssueItems) {
+        const formatted = formatIssueEntry(item);
+        if (formatted) errors.push(formatted);
+      }
+    } else if (typeof verdictObj?.summary === "string" && verdictObj.summary.trim()) {
+      errors.push(verdictObj.summary.trim());
+    } else if (typeof verdictObj?.reason === "string" && verdictObj.reason.trim()) {
+      errors.push(verdictObj.reason.trim());
+    } else {
+      const mdLines = extractMarkdownBlockingLines(outputText);
+      if (mdLines.length > 0) {
+        errors.push(...mdLines);
+      } else {
+        errors.push(
+          rawVerdict
+            ? `Review verdict was ${rawVerdict}.`
+            : "Review reported blocking issues (verdict: FAIL)."
+        );
+      }
+    }
+  }
+
+  return {
+    blockingIssuesFound,
+    failed,
+    verdict: rawVerdict,
+    errors,
+    files,
+  };
+}
+
+function resolveReviewSettings(action, input, isolationMode) {
+  const requestedReviewReceipt =
+    input?.reviewReceipt !== undefined
+      ? Boolean(input.reviewReceipt)
+      : Boolean(action?.reviewReceipt);
+  const reviewReceipt = isolationMode === "read-only" && requestedReviewReceipt;
+  const enforceVerdict =
+    input?.enforceVerdict !== undefined
+      ? Boolean(input.enforceVerdict)
+      : action?.enforceVerdict !== undefined
+        ? Boolean(action.enforceVerdict)
+        : reviewReceipt;
+  return { reviewReceipt, enforceVerdict };
+}
+
+function resolveEffectiveHostVendor(action, input, ctx) {
+  const explicit =
+    input?.hostVendor ?? action?.hostVendor ?? ctx?.params?.hostVendor ?? null;
+  if (typeof explicit === "string" && explicit.trim()) {
+    return inferHostVendor({ hostVendor: explicit.trim(), env: {} });
+  }
+  if (typeof ctx?.harness === "string" && ctx.harness.trim()) {
+    return inferHostVendor({ host: ctx.harness.trim(), env: {} });
+  }
+  return "unknown";
+}
+
+function attachVerdictDiagnosticsToOutput(rawOutput, verdict) {
+  const base = isPlainObject(rawOutput) ? { ...rawOutput } : { value: rawOutput };
+  if (!Array.isArray(base.errors) || base.errors.length === 0) {
+    base.errors = verdict.errors;
+  }
+  if (verdict.files.length > 0 && (!Array.isArray(base.files) || base.files.length === 0)) {
+    base.files = verdict.files;
+  }
+  return base;
+}
+
 export function resolveAgentAskOptions(
   action,
   input = {},
@@ -302,6 +518,10 @@ export function resolveAgentAskOptions(
     }
   }
 
+  const { reviewReceipt } = resolveReviewSettings(action, input, isolationMode);
+  const dispatchBaseDir =
+    input?.dispatchBaseDir ?? action?.dispatchBaseDir ?? ctx?.params?.dispatchBaseDir ?? null;
+
   const askOptions = {
     prompt,
     systemPrompt: systemPrompt || null,
@@ -317,7 +537,10 @@ export function resolveAgentAskOptions(
     effortOverride: input?.effortOverride ?? action?.effortOverride ?? null,
     isolationMode,
     fallback: input?.fallback ?? action?.fallback ?? "auto",
-    reviewReceipt: false,
+    reviewReceipt,
+    ...(typeof dispatchBaseDir === "string" && dispatchBaseDir.trim()
+      ? { dispatchBaseDir: dispatchBaseDir.trim() }
+      : {}),
     extraDirs: Array.isArray(input?.extraDirs)
       ? input.extraDirs
       : Array.isArray(action?.extraDirs)
@@ -352,6 +575,7 @@ export async function execute(action, input = {}, ctx = {}) {
   const workspaceDir = path.resolve(ctx.workspaceDir || process.cwd());
   const isolationMode =
     action?.sideEffect === "workspace-write" ? "shared-write" : "read-only";
+  const { reviewReceipt, enforceVerdict } = resolveReviewSettings(action, input, isolationMode);
 
   const prompt = buildPrompt(action, input, ctx);
   if (!prompt) {
@@ -377,12 +601,39 @@ export async function execute(action, input = {}, ctx = {}) {
         lease: ctx.lease || null,
         ctx,
       });
-      return normalizeHandlerResult(handlerRes, {
+      const normalized = normalizeHandlerResult(handlerRes, {
         via: "agentHandler",
         isolationMode,
         hasLease: Boolean(ctx.lease?.token),
         durationMs: Math.max(1, Date.now() - startedAt),
       });
+      if (reviewReceipt || enforceVerdict) {
+        const verdict = evaluateReviewVerdict({
+          outputText: typeof normalized.output?.text === "string" ? normalized.output.text : "",
+          parsedOutput: normalized.output,
+          guardReceipt: null,
+        });
+        const blockingIssuesFound = Boolean(
+          normalized.meta?.blockingIssuesFound === true || verdict.blockingIssuesFound
+        );
+        normalized.meta = {
+          ...(normalized.meta || {}),
+          blockingIssuesFound,
+        };
+        if (normalized.ok && normalized.outcome === "pass" && enforceVerdict && verdict.failed) {
+          return {
+            ...normalized,
+            ok: false,
+            outcome: "fail",
+            output: attachVerdictDiagnosticsToOutput(normalized.output, verdict),
+            error:
+              normalized.error ||
+              verdict.errors[0] ||
+              "Review verdict failed with blocking issues.",
+          };
+        }
+      }
+      return normalized;
     } catch (err) {
       return {
         ok: false,
@@ -405,8 +656,25 @@ export async function execute(action, input = {}, ctx = {}) {
     isolationMode,
   });
 
+  const askRunner =
+    typeof ctx.standaloneAsk === "function" ? ctx.standaloneAsk : runStandaloneAsk;
+
+  let preSnap = null;
+  let preNonGitHash = null;
+  if (reviewReceipt) {
+    try {
+      preSnap = computeWorkspaceDiffSnapshot(workspaceDir);
+      if (!preSnap.isGitRepo) {
+        preNonGitHash = computeSafeWorkspaceHash(workspaceDir).hash;
+      }
+    } catch {
+      preSnap = null;
+      preNonGitHash = null;
+    }
+  }
+
   try {
-    const res = await runStandaloneAsk(workspaceDir, askOptions);
+    const res = await askRunner(workspaceDir, askOptions);
     const durationMs = Math.max(1, Date.now() - startedAt);
 
     if (res?.ok) {
@@ -414,18 +682,73 @@ export async function execute(action, input = {}, ctx = {}) {
         res.parsedOutput && typeof res.parsedOutput === "object" && !Array.isArray(res.parsedOutput)
           ? { text: res.outputText ?? "", ...res.parsedOutput }
           : { text: res.outputText ?? "" };
+
+      const meta = {
+        askId: res.askId ?? null,
+        target: res.target ?? null,
+        driver: res.driver ?? null,
+        isolationMode,
+        hasLease: Boolean(ctx.lease?.token),
+        durationMs: res.durationMs ?? durationMs,
+      };
+
+      if (reviewReceipt || enforceVerdict) {
+        const verdict = evaluateReviewVerdict({
+          outputText: res.outputText ?? "",
+          parsedOutput: res.parsedOutput ?? null,
+          guardReceipt: res.guardReceipt ?? null,
+        });
+
+        if (reviewReceipt) {
+          let diffHash = res.guardReceipt?.diffHash ?? null;
+          if (!diffHash && preSnap && !preSnap.isGitRepo && preNonGitHash) {
+            try {
+              const postNonGitHash = computeSafeWorkspaceHash(workspaceDir).hash;
+              if (postNonGitHash === preNonGitHash) {
+                diffHash = postNonGitHash;
+              }
+            } catch {}
+          }
+          const reviewerVendor =
+            res.guardReceipt?.reviewerVendor ||
+            inferModelVendor({
+              provider: res.target?.provider ?? null,
+              model: res.target?.model ?? null,
+              vendor: res.target?.vendor ?? null,
+            });
+          const hostVendor = resolveEffectiveHostVendor(action, input, ctx);
+          const hasKnownReviewer = Boolean(reviewerVendor && reviewerVendor !== "unknown");
+          const hasKnownHost = Boolean(hostVendor && hostVendor !== "unknown");
+          const crossVendor =
+            hasKnownReviewer && hasKnownHost ? reviewerVendor !== hostVendor : null;
+
+          meta.reviewReceipt = true;
+          meta.reviewReceiptId = res.guardReceipt?.receiptId ?? null;
+          meta.diffHash = diffHash;
+          meta.reviewerVendor = reviewerVendor;
+          meta.crossVendor = crossVendor;
+          meta.blockingIssuesFound = verdict.blockingIssuesFound;
+        } else {
+          meta.blockingIssuesFound = verdict.blockingIssuesFound;
+        }
+
+        if (enforceVerdict && verdict.failed) {
+          const enrichedOutput = attachVerdictDiagnosticsToOutput(output, verdict);
+          return {
+            ok: false,
+            output: enrichedOutput,
+            outcome: "fail",
+            error: verdict.errors[0] || "Review verdict failed with blocking issues.",
+            meta,
+          };
+        }
+      }
+
       return {
         ok: true,
         output,
         outcome: "pass",
-        meta: {
-          askId: res.askId ?? null,
-          target: res.target ?? null,
-          driver: res.driver ?? null,
-          isolationMode,
-          hasLease: Boolean(ctx.lease?.token),
-          durationMs: res.durationMs ?? durationMs,
-        },
+        meta,
       };
     }
 

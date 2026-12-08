@@ -2,5 +2,9 @@
   "unity-pool-mcp": {
     "command": "${node}",
     "args": ["../../unity-pool/mcp-server.mjs"]
+  },
+  "agent-dispatch-mcp": {
+    "command": "${node}",
+    "args": ["../../agent-dispatch/dispatcher/mcp-server.mjs"]
   }
 }

@@ -12,6 +12,7 @@ import { createDefaultRegistry } from "../core/registry.mjs";
 import { validateAction, validateWorkflow } from "../core/validator.mjs";
 import { runMockWorkflow } from "../core/mock-runner.mjs";
 import { computeSafeWorkspaceHash, terminateProcessTree } from "../core/dispatch-bridge.mjs";
+import { executeTransport } from "../transports/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -20,7 +21,7 @@ const CLI_PATH = path.join(PLUGIN_ROOT, "cli.mjs");
 const MCP_SERVER_PATH = path.join(PLUGIN_ROOT, "mcp-server.mjs");
 
 describe("Built-in Templates, MCP Server Registry & SKILL.md Verification", () => {
-  it("resolves built-in unity-pool-mcp server ref to existing relative script without machine paths", () => {
+  it("resolves built-in unity-pool-mcp and agent-dispatch-mcp server refs and invokes agent-dispatch-mcp over stdio", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-flow-tpl-srv-"));
     try {
       const registry = createDefaultRegistry({
@@ -38,6 +39,37 @@ describe("Built-in Templates, MCP Server Registry & SKILL.md Verification", () =
         true,
         `Relative unity-pool-mcp script must exist at ${resolvedScript}`
       );
+
+      const dispatchSrv = registry.getMcpServerConfig("agent-dispatch-mcp");
+      assert.ok(dispatchSrv, "agent-dispatch-mcp must be registered in builtin/mcp-servers.json");
+      assert.equal(dispatchSrv.command, "${node}");
+      assert.deepEqual(dispatchSrv.args, ["../../agent-dispatch/dispatcher/mcp-server.mjs"]);
+
+      const resolvedDispatchScript = path.resolve(
+        path.dirname(dispatchSrv._source),
+        dispatchSrv.args[0]
+      );
+      assert.equal(
+        fs.existsSync(resolvedDispatchScript),
+        true,
+        `Relative agent-dispatch-mcp script must exist at ${resolvedDispatchScript}`
+      );
+
+      // End-to-end stdio JSON-RPC invocation via transport: "mcp" + serverRef: "agent-dispatch-mcp"
+      const capRes = await executeTransport(
+        {
+          id: "dispatch.caps",
+          transport: "mcp",
+          sideEffect: "read-only",
+          serverRef: "agent-dispatch-mcp",
+          tool: "dispatch_list_capabilities",
+        },
+        { repo: tmp },
+        { workspaceDir: tmp, registry, timeoutMs: 15_000 }
+      );
+      assert.equal(capRes.ok, true, `agent-dispatch-mcp call failed: ${capRes.error}`);
+      assert.equal(capRes.outcome, "pass");
+      assert.ok(Array.isArray(capRes.output?.drivers), "dispatch_list_capabilities must return drivers array");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

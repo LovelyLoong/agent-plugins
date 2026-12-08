@@ -10,9 +10,41 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { FlowEngine } from "./engine.mjs";
+import { computeSafeWorkspaceHash } from "./dispatch-bridge.mjs";
+import { FlowEngine, MOCK_ORIGINAL_TRANSPORT } from "./engine.mjs";
 import { validateWorkflow } from "./validator.mjs";
 import { createDefaultPolicyResolver } from "../policies/index.mjs";
+import { evaluateReviewVerdict } from "../transports/agent.mjs";
+
+const REVIEW_NAME_RE = /(?:^|[^a-z])review(?:er|s)?(?:$|[^a-z])/i;
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function isCrossVendorPolicySpec(spec) {
+  return (
+    typeof spec === "string" &&
+    (spec === "cross-vendor-blind-review" || spec.startsWith("cross-vendor-blind-review:"))
+  );
+}
+
+function stepHasCrossVendorPolicy(step) {
+  const lists = [step?.policies, step?.checkPolicies, step?.fixPolicies];
+  return lists.some((arr) => Array.isArray(arr) && arr.some(isCrossVendorPolicySpec));
+}
+
+function inspectWorkflowCrossVendorUsage(wf) {
+  let usesCrossVendor = Array.isArray(wf?.policies) && wf.policies.some(isCrossVendorPolicySpec);
+  const consumerSteps = new Set();
+  for (const step of Array.isArray(wf?.steps) ? wf.steps : []) {
+    if (stepHasCrossVendorPolicy(step)) {
+      usesCrossVendor = true;
+      if (step?.id) consumerSteps.add(step.id);
+    }
+  }
+  return { usesCrossVendor, consumerSteps };
+}
 
 function buildMockRegistryProxy(baseRegistry, inlineWorkflow = null) {
   const wrapAction = (action) => {
@@ -23,6 +55,7 @@ function buildMockRegistryProxy(baseRegistry, inlineWorkflow = null) {
     return {
       ...action,
       _originalTransport: action.transport,
+      [MOCK_ORIGINAL_TRANSPORT]: action.transport,
       transport: "agent",
       sideEffect: action.sideEffect || "read-only",
       promptTemplate: action.promptTemplate || action.prompt || "mock-step",
@@ -123,6 +156,7 @@ export async function runMockWorkflow(
 
   const trace = [];
   const callCounts = new Map();
+  const { usesCrossVendor, consumerSteps } = inspectWorkflowCrossVendorUsage(wf);
 
   const resolveMockEntry = (stepId, actionId) => {
     if (Object.prototype.hasOwnProperty.call(mocks, stepId)) {
@@ -175,21 +209,187 @@ export async function runMockWorkflow(
       output: result,
     });
 
-    if (
-      result &&
-      typeof result === "object" &&
-      (result.outcome === "fail" || result.outcome === "error" || result.ok === false)
-    ) {
+    const isEnvelope =
+      isPlainObject(result) &&
+      typeof result.ok === "boolean" &&
+      typeof result.outcome === "string";
+    const userMeta = isPlainObject(result?.meta) ? result.meta : null;
+    const unwrappedOutput = isEnvelope ? (result.output ?? null) : result;
+    const baseFailed =
+      isPlainObject(result) &&
+      (result.outcome === "fail" || result.outcome === "error" || result.ok === false);
+
+    const isReadOnly = (action.sideEffect || "read-only") === "read-only";
+    const hasExplicitReviewMeta = Boolean(
+      userMeta &&
+        ("diffHash" in userMeta ||
+          "reviewerVendor" in userMeta ||
+          "crossVendor" in userMeta ||
+          "reviewReceipt" in userMeta ||
+          "blockingIssuesFound" in userMeta)
+    );
+    const stepBaseId = String(ctx.stepId || "").replace(/(?:\.(?:check|fix)#\d+|\[\d+\])$/, "");
+    const isReviewProducer =
+      isReadOnly &&
+      userMeta?.reviewReceipt !== false &&
+      (input?.reviewReceipt === true ||
+        action?.reviewReceipt === true ||
+        input?.roleId === "reviewer" ||
+        action?.roleId === "reviewer" ||
+        hasExplicitReviewMeta ||
+        (usesCrossVendor &&
+          !consumerSteps.has(stepBaseId) &&
+          REVIEW_NAME_RE.test(`${ctx.stepId} ${action.id}`)));
+
+    if (isReviewProducer) {
+      const mockDiffHash = computeSafeWorkspaceHash(wsDir).hash;
+      const verdictInfo = evaluateReviewVerdict({
+        outputText: typeof unwrappedOutput?.text === "string" ? unwrappedOutput.text : "",
+        parsedOutput: unwrappedOutput,
+        guardReceipt: null,
+      });
+      const isBlocking = Boolean(
+        baseFailed || userMeta?.blockingIssuesFound === true || verdictInfo.blockingIssuesFound
+      );
+      const reviewMeta = {
+        ...(userMeta || {}),
+        diffHash: userMeta?.diffHash !== undefined ? userMeta.diffHash : mockDiffHash,
+        reviewerVendor:
+          userMeta?.reviewerVendor !== undefined
+            ? userMeta.reviewerVendor
+            : "mock-cross-vendor",
+        ...(userMeta?.crossVendor !== undefined
+          ? { crossVendor: userMeta.crossVendor }
+          : userMeta?.reviewerVendor === undefined
+            ? { crossVendor: true }
+            : {}),
+        blockingIssuesFound:
+          userMeta?.blockingIssuesFound !== undefined
+            ? Boolean(userMeta.blockingIssuesFound)
+            : isBlocking,
+        reviewReceipt: true,
+        mockReviewReceipt: true,
+      };
+      if (baseFailed) {
+        return {
+          ok: false,
+          outcome: result.outcome || "fail",
+          output: unwrappedOutput,
+          ...(result.error ? { error: String(result.error) } : {}),
+          meta: reviewMeta,
+        };
+      }
+      return {
+        ok: true,
+        outcome: "pass",
+        output: unwrappedOutput,
+        meta: reviewMeta,
+      };
+    }
+
+    if (baseFailed) {
       return {
         ok: false,
         outcome: result.outcome || "fail",
-        output: result,
+        output: unwrappedOutput,
         ...(result.error ? { error: String(result.error) } : {}),
+        ...(userMeta ? { meta: userMeta } : {}),
+      };
+    }
+
+    if (isEnvelope) {
+      return result;
+    }
+
+    if (userMeta) {
+      return {
+        ok: true,
+        outcome: "pass",
+        output: unwrappedOutput,
+        meta: userMeta,
       };
     }
 
     return result;
   };
+
+  const hasReviewPolicyMock =
+    isPlainObject(mocks) && Object.prototype.hasOwnProperty.call(mocks, "cross-vendor-blind-review");
+  const mockAwarePolicyResolver = hasReviewPolicyMock
+    ? (spec) => {
+        const base = effectivePolicyResolver(spec);
+        if (!base || !isCrossVendorPolicySpec(spec)) return base;
+        const mockSpec = mocks["cross-vendor-blind-review"];
+        const explicitlyDenied =
+          mockSpec === false ||
+          (isPlainObject(mockSpec) && (mockSpec.allow === false || mockSpec.valid === false));
+
+        if (explicitlyDenied) {
+          const denyVerdict = {
+            allow: false,
+            code: "MISSING_CROSS_VENDOR_REVIEW",
+            reason:
+              (isPlainObject(mockSpec) && typeof mockSpec.reason === "string" && mockSpec.reason) ||
+              "MISSING_CROSS_VENDOR_REVIEW: denied by mock override.",
+          };
+          return {
+            ...base,
+            beforeStep(ctx) {
+              const stepPols = Array.isArray(ctx?.step?.policies) ? ctx.step.policies : [];
+              if (!stepPols.some(isCrossVendorPolicySpec)) return { allow: true };
+              return denyVerdict;
+            },
+            afterRun() {
+              return denyVerdict;
+            },
+          };
+        }
+
+        const cfg = isPlainObject(mockSpec) ? mockSpec : {};
+        const buildSyntheticCtx = (ctx) => {
+          const currentHash = computeSafeWorkspaceHash(wsDir).hash;
+          const syntheticRec = {
+            actionId: "mock.cross-vendor-review",
+            stepId: "__mock_cross_vendor_review__",
+            transport: "agent",
+            outcome: cfg.outcome ?? "pass",
+            meta: {
+              diffHash: cfg.diffHash !== undefined ? cfg.diffHash : currentHash,
+              reviewerVendor:
+                cfg.reviewerVendor !== undefined ? cfg.reviewerVendor : "mock-cross-vendor",
+              ...(cfg.crossVendor !== undefined
+                ? { crossVendor: cfg.crossVendor }
+                : cfg.reviewerVendor === undefined
+                  ? { crossVendor: true }
+                  : {}),
+              blockingIssuesFound: Boolean(cfg.blockingIssuesFound),
+              mockReviewReceipt: true,
+            },
+          };
+          return {
+            ...ctx,
+            receipts: {
+              ...(ctx?.receipts || {}),
+              __mock_cross_vendor_review__: syntheticRec,
+            },
+          };
+        };
+
+        return {
+          ...base,
+          beforeStep(ctx) {
+            return typeof base.beforeStep === "function"
+              ? base.beforeStep(buildSyntheticCtx(ctx))
+              : { allow: true };
+          },
+          afterRun(ctx) {
+            return typeof base.afterRun === "function"
+              ? base.afterRun(buildSyntheticCtx(ctx))
+              : { allow: true };
+          },
+        };
+      }
+    : effectivePolicyResolver;
 
   try {
     const engine = new FlowEngine({
@@ -197,7 +397,7 @@ export async function runMockWorkflow(
       runsDir,
       workspaceDir: wsDir,
       policies,
-      policyResolver: effectivePolicyResolver,
+      policyResolver: mockAwarePolicyResolver,
       agentHandler: mockAgentHandler,
     });
 
@@ -236,6 +436,9 @@ export async function runMockWorkflow(
           }
         : {}),
       ...(res.failedStep ? { failedStep: res.failedStep } : {}),
+      ...(res.deniedStep ? { deniedStep: res.deniedStep } : {}),
+      ...(res.policyId ? { policyId: res.policyId } : {}),
+      ...(res.code ? { code: res.code } : {}),
       ...(res.reason ? { reason: res.reason } : {}),
     };
   } finally {

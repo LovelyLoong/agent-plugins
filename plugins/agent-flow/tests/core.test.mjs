@@ -691,6 +691,94 @@ test("validator: action schema, DAG topo-sort, duplicate step, dangling needs, c
       { knownPolicies: ["my-custom-hook"] }
     );
     assert.equal(customPolRes.valid, true, customPolRes.errors.join("; "));
+
+    // Action schema supports reviewReceipt, enforceVerdict, hostVendor, and forwardOutputMeta (boolean | string[])
+    assert.equal(
+      validateAction({
+        id: "act.review",
+        transport: "agent",
+        sideEffect: "read-only",
+        reviewReceipt: true,
+        enforceVerdict: true,
+        hostVendor: "anthropic",
+      }).valid,
+      true
+    );
+    assert.equal(
+      validateAction({
+        id: "act.cli-meta-bool",
+        transport: "cli",
+        sideEffect: "read-only",
+        bin: "node",
+        forwardOutputMeta: true,
+      }).valid,
+      true
+    );
+    assert.equal(
+      validateAction({
+        id: "act.cli-meta-arr",
+        transport: "cli",
+        sideEffect: "read-only",
+        bin: "node",
+        forwardOutputMeta: ["diffHash", "crossVendor"],
+      }).valid,
+      true
+    );
+    assert.equal(
+      validateAction({
+        id: "act.cli-meta-bad",
+        transport: "cli",
+        sideEffect: "read-only",
+        bin: "node",
+        forwardOutputMeta: "yes",
+      }).valid,
+      false
+    );
+
+    // Loop checkPolicies / fixPolicies / checkAllowedTools / fixAllowedTools validation
+    const validLoopPol = validateWorkflow(
+      {
+        id: "wf-loop-pol-ok",
+        steps: [
+          {
+            id: "lp",
+            kind: "loop",
+            checkUses: "act.fix",
+            fixUses: "act.fix",
+            checkPolicies: ["read-only-guard", "require-provenance:compile"],
+            fixPolicies: ["external-write-gate"],
+            checkAllowedTools: ["act.fix"],
+            fixAllowedTools: ["act.fix"],
+          },
+        ],
+      },
+      reg
+    );
+    assert.equal(validLoopPol.valid, true, validLoopPol.errors.join("; "));
+
+    const badLoopPol = validateWorkflow(
+      {
+        id: "wf-loop-pol-bad",
+        steps: [
+          {
+            id: "lp",
+            kind: "loop",
+            checkUses: "act.fix",
+            fixUses: "act.fix",
+            checkPolicies: ["bogus-check-policy"],
+            fixPolicies: ["bogus-fix-policy"],
+            checkAllowedTools: ["missing.check-tool"],
+            fixAllowedTools: ["missing.fix-tool"],
+          },
+        ],
+      },
+      reg
+    );
+    assert.equal(badLoopPol.valid, false);
+    assert.ok(badLoopPol.errors.some((e) => e.includes("Unknown policy 'bogus-check-policy'")));
+    assert.ok(badLoopPol.errors.some((e) => e.includes("Unknown policy 'bogus-fix-policy'")));
+    assert.ok(badLoopPol.errors.some((e) => e.includes("missing.check-tool")));
+    assert.ok(badLoopPol.errors.some((e) => e.includes("missing.fix-tool")));
   } finally {
     cleanupDir(tmp);
   }

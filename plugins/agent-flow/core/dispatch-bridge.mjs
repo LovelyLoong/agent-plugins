@@ -33,6 +33,7 @@ import {
 import { validateAgainstSchema } from "../../agent-dispatch/schemas/schema-validator.mjs";
 import {
   buildDirectSpawnSpec,
+  extractJsonFromText,
   findExecutableOnPath,
   terminateProcessTree,
 } from "../../agent-dispatch/dispatcher/driver-interface.mjs";
@@ -45,8 +46,13 @@ import {
 } from "../../agent-dispatch/core/receipt-store.mjs";
 import {
   computeWorkspaceDiffSnapshot,
+  detectBlockingIssuesFromOutput,
   findValidCrossReviewReceipt,
 } from "../../agent-dispatch/dispatcher/guard-receipts.mjs";
+import {
+  inferHostVendor,
+  inferModelVendor,
+} from "../../agent-dispatch/dispatcher/drivers/vendor-map.mjs";
 import {
   getDispatchCapabilities,
   runStandaloneAsk,
@@ -72,6 +78,7 @@ export {
   writeJsonAtomic,
   validateAgainstSchema,
   buildDirectSpawnSpec,
+  extractJsonFromText,
   findExecutableOnPath,
   terminateProcessTree,
   appendAttestationReceipt,
@@ -80,7 +87,10 @@ export {
   isPathInsideRoot,
   listVerifiedReceiptsAcrossStores,
   computeWorkspaceDiffSnapshot,
+  detectBlockingIssuesFromOutput,
   findValidCrossReviewReceipt,
+  inferHostVendor,
+  inferModelVendor,
   getDispatchCapabilities,
   runStandaloneAsk,
 };

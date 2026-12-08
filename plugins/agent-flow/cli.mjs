@@ -396,7 +396,7 @@ export async function runCli(argv = [], opts = {}) {
 
     let dispatchCaps = null;
     try {
-      dispatchCaps = getDispatchCapabilities({ workspaceDir, homeDir, env });
+      dispatchCaps = getDispatchCapabilities(workspaceDir, { homeDir, env });
     } catch {
       dispatchCaps = null;
     }

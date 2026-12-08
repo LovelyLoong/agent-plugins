@@ -938,6 +938,243 @@ describe("Mock Runner (`runMockWorkflow`)", () => {
       sb.cleanup();
     }
   });
+
+  it("supports require-provenance:<stepId> and cross-vendor-blind-review cleanly in --mock while preserving anti-spoofing", async () => {
+    const sb = createSandbox("agent-flow-mock-pol-");
+    try {
+      // 1. require-provenance:<stepId> passes in --mock for non-agent step (including across suspend -> resume)
+      const wfStepProv = {
+        id: "wf-mock-step-prov",
+        steps: [
+          { id: "compile_step", uses: "unity.compile" },
+          { id: "gate", kind: "suspend", needs: ["compile_step"], question: "Ship?" },
+          {
+            id: "ship",
+            uses: "cli.xlsx-check",
+            needs: ["gate"],
+            policies: ["require-provenance:compile_step"],
+            with: { table: "t.csv" },
+          },
+        ],
+      };
+      const stepProvOk = await runMockWorkflow(wfStepProv, {
+        registry: sb.registry,
+        resumeSignals: [{ decision: "approve" }],
+      });
+      assert.equal(stepProvOk.ok, true, `Expected mock stepId provenance to pass: ${stepProvOk.reason || ""}`);
+      assert.equal(stepProvOk.status, "completed");
+
+      // 2. Anti-spoofing preserved in --mock: agent step named "compile_step" MUST still fail require-provenance:compile_step
+      const wfAgentSpoof = {
+        id: "wf-mock-agent-spoof",
+        steps: [
+          { id: "compile_step", uses: "agent.call", with: { prompt: "Fake compile" } },
+          {
+            id: "ship",
+            uses: "cli.xlsx-check",
+            needs: ["compile_step"],
+            policies: ["require-provenance:compile_step"],
+            with: { table: "t.csv" },
+          },
+        ],
+      };
+      const spoofDenied = await runMockWorkflow(wfAgentSpoof, { registry: sb.registry });
+      assert.equal(spoofDenied.ok, false);
+      assert.equal(spoofDenied.status, "denied");
+      assert.equal(spoofDenied.code, "EVIDENCE_MISMATCH");
+
+      // 3. cross-vendor-blind-review passes in default --mock when workflow has a read-only review step
+      const wfInRunReview = {
+        id: "wf-mock-review-pass",
+        policies: ["cross-vendor-blind-review"],
+        steps: [
+          { id: "build", uses: "cli.xlsx-check", with: { table: "items.csv" } },
+          {
+            id: "blind_review",
+            uses: "agent.call",
+            needs: ["build"],
+            with: { prompt: "Review diff", reviewReceipt: true },
+          },
+        ],
+      };
+      const revPass = await runMockWorkflow(wfInRunReview, { registry: sb.registry });
+      assert.equal(revPass.ok, true, `Expected default --mock review workflow to pass: ${revPass.reason || ""}`);
+      assert.equal(revPass.status, "completed");
+      assert.equal(revPass.receipts.blind_review?.meta?.crossVendor, true);
+      assert.equal(revPass.receipts.blind_review?.meta?.blockingIssuesFound, false);
+
+      // 4. Mocking blocking issues, crossVendor:false, or stale diffHash denies with MISSING_CROSS_VENDOR_REVIEW
+      const revBlocking = await runMockWorkflow(
+        {
+          id: "wf-mock-review-soft-block",
+          policies: ["cross-vendor-blind-review"],
+          steps: [
+            {
+              id: "blind_review",
+              uses: "agent.call",
+              with: { prompt: "Review diff", reviewReceipt: true, enforceVerdict: false },
+            },
+          ],
+        },
+        {
+          registry: sb.registry,
+          mocks: { blind_review: { verdict: "FAIL", blockingIssues: ["P0: crash"] } },
+        }
+      );
+      assert.equal(revBlocking.ok, false);
+      assert.equal(revBlocking.status, "denied");
+      assert.equal(revBlocking.code, "MISSING_CROSS_VENDOR_REVIEW");
+
+      const revSameVendor = await runMockWorkflow(wfInRunReview, {
+        registry: sb.registry,
+        mocks: { blind_review: { meta: { crossVendor: false } } },
+      });
+      assert.equal(revSameVendor.ok, false);
+      assert.equal(revSameVendor.status, "denied");
+      assert.equal(revSameVendor.code, "MISSING_CROSS_VENDOR_REVIEW");
+
+      const revStaleHash = await runMockWorkflow(wfInRunReview, {
+        registry: sb.registry,
+        mocks: { blind_review: { meta: { diffHash: "sha256:stale0000" } } },
+      });
+      assert.equal(revStaleHash.ok, false);
+      assert.equal(revStaleHash.status, "denied");
+      assert.equal(revStaleHash.code, "MISSING_CROSS_VENDOR_REVIEW");
+
+      // 5. External-receipt-only workflow (no in-run review step): denied by default, testable via mocks["cross-vendor-blind-review"]
+      const wfGateOnly = {
+        id: "wf-mock-gate-only",
+        steps: [
+          {
+            id: "release",
+            uses: "cli.xlsx-check",
+            policies: ["cross-vendor-blind-review"],
+            with: { table: "items.csv" },
+          },
+        ],
+      };
+      const gateDefaultDenied = await runMockWorkflow(wfGateOnly, { registry: sb.registry });
+      assert.equal(gateDefaultDenied.ok, false);
+      assert.equal(gateDefaultDenied.status, "denied");
+      assert.equal(gateDefaultDenied.code, "MISSING_CROSS_VENDOR_REVIEW");
+
+      const gateMockAllowed = await runMockWorkflow(wfGateOnly, {
+        registry: sb.registry,
+        mocks: { "cross-vendor-blind-review": true },
+      });
+      assert.equal(gateMockAllowed.ok, true);
+      assert.equal(gateMockAllowed.status, "completed");
+
+      const gateMockDenied = await runMockWorkflow(wfInRunReview, {
+        registry: sb.registry,
+        mocks: { "cross-vendor-blind-review": false },
+      });
+      assert.equal(gateMockDenied.ok, false);
+      assert.equal(gateMockDenied.status, "denied");
+      assert.equal(gateMockDenied.code, "MISSING_CROSS_VENDOR_REVIEW");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  it("kind: loop separates checkPolicies and fixPolicies without leaking read-only-guard into fixUses", async () => {
+    const sb = createSandbox("agent-flow-loop-pol-sep-");
+    try {
+      const seenPolicyHooks = [];
+      writeJson(path.join(sb.projectDir, "workflows", "wf-loop-check-fix-pol.json"), {
+        id: "wf-loop-check-fix-pol",
+        steps: [
+          { id: "pre_check", uses: "cli.xlsx-check", with: { table: "items.csv" } },
+          {
+            id: "compile_fix",
+            kind: "loop",
+            needs: ["pre_check"],
+            maxIterations: 3,
+            checkUses: "unity.compile",
+            fixUses: "agent.fix",
+            policies: ["shared-hook"],
+            checkPolicies: ["read-only-guard", "require-provenance:pre_check", "check-only-hook"],
+            fixPolicies: ["fix-only-hook"],
+          },
+        ],
+      });
+
+      const engine = new FlowEngine({
+        registry: sb.registry,
+        runsDir: sb.runsDir,
+        workspaceDir: sb.wsDir,
+        policies: {
+          "shared-hook": {
+            beforeStep: ({ action }) => {
+              seenPolicyHooks.push(`shared:${action.id}`);
+              return { allow: true };
+            },
+          },
+          "check-only-hook": {
+            beforeStep: ({ action }) => {
+              seenPolicyHooks.push(`check:${action.id}`);
+              return { allow: true };
+            },
+          },
+          "fix-only-hook": {
+            beforeStep: ({ action }) => {
+              seenPolicyHooks.push(`fix:${action.id}`);
+              return { allow: true };
+            },
+          },
+        },
+        agentHandler: async ({ action }) => {
+          if (action.id === "agent.fix") {
+            // Mutates workspace (allowed because read-only-guard is ONLY in checkPolicies!)
+            fs.writeFileSync(path.join(sb.wsDir, "fix-marker.txt"), "fixed by loop\n", "utf8");
+            return { patched: true };
+          }
+          return { ok: true };
+        },
+      });
+
+      // Iteration 1: pre_check passes -> check#1 passes require-provenance:pre_check & fails compile -> fix#1 writes file (NOT blocked by read-only-guard) ->
+      // Iteration 2: pre_check receipt is now stale after fix#1 mutated workspace, so check#2's require-provenance:pre_check catches drift cleanly!
+      const staleRes = await engine.run("wf-loop-check-fix-pol", { runId: "run_loop_sep_1" });
+      assert.equal(staleRes.status, "denied");
+      assert.equal(staleRes.code, "EVIDENCE_MISMATCH");
+      assert.equal(staleRes.deniedStep, "compile_fix.check#2");
+      assert.deepEqual(seenPolicyHooks, [
+        "shared:unity.compile",
+        "check:unity.compile",
+        "shared:agent.fix",
+        "fix:agent.fix",
+        "shared:unity.compile",
+      ]);
+
+      // Without provenance drift constraint, checkPolicies: ["read-only-guard"] lets fixUses mutate & loop complete!
+      fs.rmSync(path.join(sb.wsDir, "fix-marker.txt"), { force: true });
+      seenPolicyHooks.length = 0;
+      writeJson(path.join(sb.projectDir, "workflows", "wf-loop-ro-check.json"), {
+        id: "wf-loop-ro-check",
+        steps: [
+          {
+            id: "compile_fix",
+            kind: "loop",
+            maxIterations: 3,
+            checkUses: "unity.compile",
+            fixUses: "agent.fix",
+            checkPolicies: ["read-only-guard", "check-only-hook"],
+            fixPolicies: ["fix-only-hook"],
+          },
+        ],
+      });
+      const okRes = await engine.run("wf-loop-ro-check", { runId: "run_loop_sep_2" });
+      assert.equal(okRes.status, "completed");
+      assert.deepEqual(seenPolicyHooks, [
+        "check:unity.compile",
+        "fix:agent.fix",
+        "check:unity.compile",
+      ]);
+    } finally {
+      sb.cleanup();
+    }
+  });
 });
 
 describe("CLI E2E (`plugins/agent-flow/cli.mjs`)", () => {
@@ -983,6 +1220,7 @@ describe("CLI E2E (`plugins/agent-flow/cli.mjs`)", () => {
       assert.equal(doc.status, 0);
       assert.equal(doc.json.ok, true);
       assert.equal(doc.json.runsDirSafe, true);
+      assert.equal(doc.json.dispatchAvailable, true);
 
       // 2. list-actions (built-ins)
       const listAct = runSubCli(["list-actions", "--workspace", sb.wsDir]);

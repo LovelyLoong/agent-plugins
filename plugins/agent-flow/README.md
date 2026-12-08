@@ -112,8 +112,10 @@ Any external tool or model integrates through one of 6 declarative transports �
   "args": ["./scripts/build-tables.mjs", "--table", "{{table}}"]
 }
 ```
+By default, `cli` stdout JSON does not merge into `receipt.meta`. Trusted CLI actions can opt in via `"forwardOutputMeta": true` (or a key allowlist such as `["diffHash", "reviewerVendor", "crossVendor", "blockingIssuesFound"]`) in the Action manifest; transport-owned fields (`exitCode`, `durationMs`, `stderr`, etc.) are never overridden. For high-assurance gates, prefer external tamper-evident receipt stores or `transport: "agent"` with `reviewReceipt: true`.
 
 ### 2. `mcp` — Any Stdio JSON-RPC 2.0 MCP Server (`serverRef` or inline `server`)
+Built-in `serverRef`s include `unity-pool-mcp` and `agent-dispatch-mcp`.
 ```json
 {
   "id": "notify.send",
@@ -137,7 +139,7 @@ Any external tool or model integrates through one of 6 declarative transports �
 }
 ```
 
-### 4. `agent` — Heterogeneous LLM Calls via `agent-dispatch` (supports `allowedTools`)
+### 4. `agent` — Heterogeneous LLM Calls via `agent-dispatch` (supports `allowedTools`, `reviewReceipt`, `enforceVerdict`)
 ```json
 {
   "id": "agent.call",
@@ -147,6 +149,7 @@ Any external tool or model integrates through one of 6 declarative transports �
   "description": "Invoke any heterogeneous model via agent-dispatch in read-only mode"
 }
 ```
+Pass `reviewReceipt: true` (on the Action or step `with` for `read-only` calls) to record a guard review receipt and populate `receipt.meta.{diffHash, reviewerVendor, crossVendor, blockingIssuesFound}` for `cross-vendor-blind-review`. Structured verdict enforcement (`enforceVerdict`, enabled by default when `reviewReceipt: true`, or opt-in independently) converts `verdict: "FAIL"` / `blockingIssuesFound: true` / P0-P1 findings into `outcome: "fail"` with `output.errors` and `output.files` for `kind: "loop"` self-healing.
 
 ### 5. `module` — Local ESM `.mjs` Transform Escape Hatch
 ```json
@@ -237,15 +240,15 @@ The dispatched CLI must have `agent-flow-mcp` registered (`scripts/install.mjs` 
 
 ## 6 Built-In Evidence-Only Policies & `compensate` Hooks
 
-Attach policies at workflow scope (`workflow.policies[]`) or step scope (`step.policies[]`):
+Attach policies at workflow scope (`workflow.policies[]`), step scope (`step.policies[]`), or—for `kind: "loop"` steps—separately per phase via `step.checkPolicies[]` and `step.fixPolicies[]` (e.g. attach `read-only-guard` or `require-provenance:<id>` to `checkUses` without blocking writes in `fixUses`):
 
 | Policy Spec | Enforcement | Denial Code |
 |---|---|---|
 | `read-only-guard` | Verifies `ws-hash/v1` pre/post workspace hash is unchanged for `read-only` steps | `READ_ONLY_VIOLATION` |
 | `require-pass-receipt` | Requires external step receipt `outcome === "pass"` (rejects unverified self-reports) | `EVIDENCE_MISMATCH` |
-| `require-provenance:<id>` | Requires a passing receipt for `<actionId\|stepId\|checkId>` in run receipts or external `AttestationReceipt` store | `EVIDENCE_MISMATCH` |
+| `require-provenance:<id>` | Requires a passing receipt for `<actionId\|stepId\|checkId>` in run receipts or external `AttestationReceipt` store (works with `--mock` via original transport preservation) | `EVIDENCE_MISMATCH` |
 | `external-write-gate` | Blocks `external-write` actions unless approved via a prior `suspend` resume signal or `params.allowExternalWrite === true` | `EXTERNAL_WRITE_APPROVAL_REQUIRED` |
-| `cross-vendor-blind-review` | Verifies a cross-vendor blind review receipt matches the current workspace `diffHash` | `MISSING_CROSS_VENDOR_REVIEW` |
+| `cross-vendor-blind-review` | Verifies a cross-vendor blind review receipt matches the current workspace `diffHash` (in `--mock`, auto-synthesizes receipts on read-only review steps and accepts `mocks["cross-vendor-blind-review"]`) | `MISSING_CROSS_VENDOR_REVIEW` |
 | `docsync-ace` | Runs optional workspace docsync adapter checks when configured (passes cleanly with advisory note otherwise) | `DOCSYNC_VIOLATION` |
 
 When an action with `compensate: "<cleanup-action-id>"` fails, `FlowEngine` automatically executes the compensating action and records the compensation receipt in the event log.

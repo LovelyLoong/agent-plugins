@@ -185,6 +185,72 @@ describe("transports/cli", () => {
       assert.equal(failRes.outcome, "fail");
       assert.equal(failRes.meta.exitCode, 7);
       assert.match(failRes.error, /boom stderr/);
+
+      // Default CLI action MUST NOT merge stdout JSON meta into receipt meta
+      const defaultMetaRes = await executeTransport(
+        {
+          id: "cli.meta-default",
+          transport: "cli",
+          sideEffect: "read-only",
+          argv: [
+            "node",
+            "-e",
+            "console.log(JSON.stringify({ ok: true, meta: { diffHash: 'sha256:spoof', crossVendor: true } }))",
+          ],
+        },
+        {},
+        { workspaceDir: tmp }
+      );
+      assert.equal(defaultMetaRes.ok, true);
+      assert.equal(defaultMetaRes.meta.diffHash, undefined);
+      assert.equal(defaultMetaRes.meta.crossVendor, undefined);
+
+      // Opt-in forwardOutputMeta: true merges custom meta safely while preserving transport fields
+      const fwdAllRes = await executeTransport(
+        {
+          id: "cli.meta-fwd-all",
+          transport: "cli",
+          sideEffect: "read-only",
+          forwardOutputMeta: true,
+          argv: [
+            "node",
+            "-e",
+            "console.log(JSON.stringify({ verdict: 'PASS', meta: { diffHash: 'sha256:abc', reviewerVendor: 'openai', crossVendor: true, blockingIssuesFound: false, exitCode: 99, durationMs: 999999, stderr: 'spoofed', __proto__: { polluted: true } } }))",
+          ],
+        },
+        {},
+        { workspaceDir: tmp }
+      );
+      assert.equal(fwdAllRes.ok, true);
+      assert.equal(fwdAllRes.meta.diffHash, "sha256:abc");
+      assert.equal(fwdAllRes.meta.reviewerVendor, "openai");
+      assert.equal(fwdAllRes.meta.crossVendor, true);
+      assert.equal(fwdAllRes.meta.blockingIssuesFound, false);
+      assert.equal(fwdAllRes.meta.exitCode, 0);
+      assert.notEqual(fwdAllRes.meta.stderr, "spoofed");
+      assert.equal(({}).polluted, undefined);
+
+      // Opt-in forwardOutputMeta allowlist array forwards only listed keys
+      const fwdAllowRes = await executeTransport(
+        {
+          id: "cli.meta-fwd-allow",
+          transport: "cli",
+          sideEffect: "read-only",
+          forwardOutputMeta: ["diffHash", "crossVendor"],
+          argv: [
+            "node",
+            "-e",
+            "console.log(JSON.stringify({ meta: { diffHash: 'sha256:allow', crossVendor: true, secretNote: 'drop-me', exitCode: 42 } }))",
+          ],
+        },
+        {},
+        { workspaceDir: tmp }
+      );
+      assert.equal(fwdAllowRes.ok, true);
+      assert.equal(fwdAllowRes.meta.diffHash, "sha256:allow");
+      assert.equal(fwdAllowRes.meta.crossVendor, true);
+      assert.equal(fwdAllowRes.meta.secretNote, undefined);
+      assert.equal(fwdAllowRes.meta.exitCode, 0);
     } finally {
       rmSafe(tmp);
     }
@@ -992,6 +1058,267 @@ describe("transports/agent", () => {
       assert.ok(!eventsNdjson.includes(leaseToken), "events.ndjson must redact leaseToken");
       assert.ok(!jobJson.includes(leaseToken), "job.json must redact leaseToken");
       assert.ok(!String(res.outputText || "").includes(leaseToken), "returned outputText must redact leaseToken");
+    } finally {
+      rmSafe(tmp);
+    }
+  });
+
+  it("supports opt-in reviewReceipt and structured verdict evaluation (pass, fail, P0/P1, markdown, enforceVerdict:false, vendor inference)", async () => {
+    const tmp = makeTempDir("af-agent-review-");
+    try {
+      const roAction = { id: "agent.call", transport: "agent", sideEffect: "read-only" };
+      const rwAction = { id: "agent.fix", transport: "agent", sideEffect: "workspace-write" };
+
+      // 1. resolveAgentAskOptions: default false, opt-in true on input/action for read-only, forced false on workspace-write
+      assert.equal(
+        resolveAgentAskOptions(roAction, { prompt: "Plan" }, {}, { prompt: "Plan", isolationMode: "read-only" })
+          .reviewReceipt,
+        false
+      );
+      assert.equal(
+        resolveAgentAskOptions(
+          roAction,
+          { prompt: "Review", reviewReceipt: true, dispatchBaseDir: tmp },
+          {},
+          { prompt: "Review", isolationMode: "read-only" }
+        ).reviewReceipt,
+        true
+      );
+      assert.equal(
+        resolveAgentAskOptions(
+          { ...roAction, reviewReceipt: true },
+          { prompt: "Review" },
+          {},
+          { prompt: "Review", isolationMode: "read-only" }
+        ).reviewReceipt,
+        true
+      );
+      assert.equal(
+        resolveAgentAskOptions(
+          rwAction,
+          { prompt: "Fix", reviewReceipt: true },
+          {},
+          { prompt: "Fix", isolationMode: "shared-write" }
+        ).reviewReceipt,
+        false
+      );
+
+      // Control keys (reviewReceipt, enforceVerdict, hostVendor, dispatchBaseDir) must NOT leak into Workflow Step Context
+      const builtPrompt = buildPrompt(
+        roAction,
+        {
+          prompt: "Blind review",
+          reviewReceipt: true,
+          enforceVerdict: true,
+          hostVendor: "anthropic",
+          dispatchBaseDir: tmp,
+        },
+        {}
+      );
+      assert.equal(builtPrompt, "Blind review");
+
+      // 2. Standalone PASS with reviewReceipt: true + guardReceipt -> meta populated with crossVendor: true
+      const seenAskOpts = [];
+      const passRes = await executeTransport(
+        roAction,
+        { prompt: "Blind review", reviewReceipt: true, hostVendor: "anthropic" },
+        {
+          workspaceDir: tmp,
+          standaloneAsk: async (_ws, opts) => {
+            seenAskOpts.push(opts);
+            return {
+              ok: true,
+              askId: "ask_rev_1",
+              target: { provider: "codex", model: "gpt-5.4" },
+              driver: "codex-cli",
+              outputText: JSON.stringify({ verdict: "PASS", blockingIssues: [] }),
+              parsedOutput: { verdict: "PASS", blockingIssues: [] },
+              guardReceipt: {
+                receiptId: "gr_01",
+                diffHash: "sha256:deadbeef",
+                reviewerVendor: "openai",
+                blockingIssuesFound: false,
+              },
+              durationMs: 25,
+            };
+          },
+        }
+      );
+      assert.equal(seenAskOpts[0].reviewReceipt, true);
+      assert.equal(passRes.ok, true);
+      assert.equal(passRes.outcome, "pass");
+      assert.equal(passRes.meta.reviewReceipt, true);
+      assert.equal(passRes.meta.reviewReceiptId, "gr_01");
+      assert.equal(passRes.meta.diffHash, "sha256:deadbeef");
+      assert.equal(passRes.meta.reviewerVendor, "openai");
+      assert.equal(passRes.meta.crossVendor, true);
+      assert.equal(passRes.meta.blockingIssuesFound, false);
+
+      // 3. Same-vendor (hostVendor === reviewerVendor) sets crossVendor: false; unknown hostVendor sets crossVendor: null
+      const sameVendorRes = await executeTransport(
+        roAction,
+        { prompt: "Blind review", reviewReceipt: true, hostVendor: "openai" },
+        {
+          workspaceDir: tmp,
+          standaloneAsk: async () => ({
+            ok: true,
+            askId: "ask_rev_same",
+            target: { provider: "codex", model: "gpt-5.4" },
+            driver: "codex-cli",
+            outputText: JSON.stringify({ verdict: "PASS" }),
+            parsedOutput: { verdict: "PASS" },
+            guardReceipt: {
+              receiptId: "gr_02",
+              diffHash: "sha256:deadbeef",
+              reviewerVendor: "openai",
+              blockingIssuesFound: false,
+            },
+          }),
+        }
+      );
+      assert.equal(sameVendorRes.meta.crossVendor, false);
+
+      const unknownHostRes = await executeTransport(
+        roAction,
+        { prompt: "Blind review", reviewReceipt: true },
+        {
+          workspaceDir: tmp,
+          standaloneAsk: async () => ({
+            ok: true,
+            askId: "ask_rev_unk",
+            target: { provider: "codex", model: "gpt-5.4" },
+            driver: "codex-cli",
+            outputText: JSON.stringify({ verdict: "PASS" }),
+            parsedOutput: { verdict: "PASS" },
+            guardReceipt: {
+              receiptId: "gr_03",
+              diffHash: "sha256:deadbeef",
+              reviewerVendor: "openai",
+              blockingIssuesFound: false,
+            },
+          }),
+        }
+      );
+      assert.equal(unknownHostRes.meta.reviewerVendor, "openai");
+      assert.equal(unknownHostRes.meta.crossVendor, null);
+
+      // 4. FAIL verdict / blockingIssuesFound / P0 issues / markdown ## P0 -> outcome: "fail" + output.errors & files
+      const failJsonRes = await executeTransport(
+        roAction,
+        { prompt: "Blind review", reviewReceipt: true, hostVendor: "anthropic" },
+        {
+          workspaceDir: tmp,
+          standaloneAsk: async () => ({
+            ok: true,
+            askId: "ask_rev_fail",
+            target: { provider: "codex", model: "gpt-5.4" },
+            driver: "codex-cli",
+            outputText: JSON.stringify({
+              verdict: "FAIL",
+              blockingIssues: [{ severity: "P0", file: "src/auth.mjs", line: 42, message: "Auth bypass" }],
+            }),
+            parsedOutput: {
+              verdict: "FAIL",
+              blockingIssues: [{ severity: "P0", file: "src/auth.mjs", line: 42, message: "Auth bypass" }],
+            },
+            guardReceipt: {
+              receiptId: "gr_04",
+              diffHash: "sha256:deadbeef",
+              reviewerVendor: "openai",
+              blockingIssuesFound: true,
+            },
+          }),
+        }
+      );
+      assert.equal(failJsonRes.ok, false);
+      assert.equal(failJsonRes.outcome, "fail");
+      assert.equal(failJsonRes.meta.blockingIssuesFound, true);
+      assert.equal(failJsonRes.meta.diffHash, "sha256:deadbeef");
+      assert.deepEqual(failJsonRes.output.files, ["src/auth.mjs"]);
+      assert.ok(failJsonRes.output.errors.some((e) => /Auth bypass/.test(e)));
+
+      const failFlagRes = await executeTransport(
+        roAction,
+        { prompt: "Check", enforceVerdict: true },
+        {
+          workspaceDir: tmp,
+          standaloneAsk: async () => ({
+            ok: true,
+            askId: "ask_rev_flag",
+            target: { provider: "codex", model: "gpt-5.4" },
+            driver: "codex-cli",
+            outputText: JSON.stringify({ blockingIssuesFound: true, summary: "Race condition found" }),
+            parsedOutput: { blockingIssuesFound: true, summary: "Race condition found" },
+          }),
+        }
+      );
+      assert.equal(failFlagRes.ok, false);
+      assert.equal(failFlagRes.outcome, "fail");
+      assert.equal(failFlagRes.meta.blockingIssuesFound, true);
+      assert.deepEqual(failFlagRes.output.errors, ["Race condition found"]);
+
+      const failMdRes = await executeTransport(
+        roAction,
+        { prompt: "Check", enforceVerdict: true },
+        {
+          workspaceDir: tmp,
+          standaloneAsk: async () => ({
+            ok: true,
+            askId: "ask_rev_md",
+            target: { provider: "codex", model: "gpt-5.4" },
+            driver: "codex-cli",
+            outputText: "## P0\n- Unbounded recursion in parser.mjs",
+          }),
+        }
+      );
+      assert.equal(failMdRes.ok, false);
+      assert.equal(failMdRes.outcome, "fail");
+      assert.equal(failMdRes.meta.blockingIssuesFound, true);
+      assert.ok(failMdRes.output.errors.some((e) => /Unbounded recursion/.test(e)));
+
+      // 5. enforceVerdict: false keeps outcome: "pass" while still recording meta.blockingIssuesFound: true
+      const nonEnforcedRes = await executeTransport(
+        roAction,
+        { prompt: "Blind review", reviewReceipt: true, enforceVerdict: false, hostVendor: "anthropic" },
+        {
+          workspaceDir: tmp,
+          standaloneAsk: async () => ({
+            ok: true,
+            askId: "ask_rev_soft",
+            target: { provider: "codex", model: "gpt-5.4" },
+            driver: "codex-cli",
+            outputText: JSON.stringify({ verdict: "FAIL", blockingIssues: ["P1: leak"] }),
+            parsedOutput: { verdict: "FAIL", blockingIssues: ["P1: leak"] },
+            guardReceipt: {
+              receiptId: "gr_05",
+              diffHash: "sha256:deadbeef",
+              reviewerVendor: "openai",
+              blockingIssuesFound: true,
+            },
+          }),
+        }
+      );
+      assert.equal(nonEnforcedRes.ok, true);
+      assert.equal(nonEnforcedRes.outcome, "pass");
+      assert.equal(nonEnforcedRes.meta.blockingIssuesFound, true);
+
+      // 6. agentHandler path also enforces structured verdict when reviewReceipt / enforceVerdict is enabled
+      const handlerFailRes = await executeTransport(
+        roAction,
+        { prompt: "Review", enforceVerdict: true },
+        {
+          workspaceDir: tmp,
+          agentHandler: async () => ({
+            verdict: "FAIL",
+            issues: [{ severity: "P1", file: "core.mjs", message: "Missing guard" }],
+          }),
+        }
+      );
+      assert.equal(handlerFailRes.ok, false);
+      assert.equal(handlerFailRes.outcome, "fail");
+      assert.equal(handlerFailRes.meta.blockingIssuesFound, true);
+      assert.deepEqual(handlerFailRes.output.files, ["core.mjs"]);
+      assert.ok(handlerFailRes.output.errors.some((e) => /Missing guard/.test(e)));
     } finally {
       rmSafe(tmp);
     }

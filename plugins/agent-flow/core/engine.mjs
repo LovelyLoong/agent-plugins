@@ -45,6 +45,7 @@ import { validateWorkflow } from "./validator.mjs";
 import { computeActionDigest } from "../gateway/lease-manager.mjs";
 
 const INTERNAL_CHILD_TOKEN = Symbol("agent-flow.internal-child-run");
+export const MOCK_ORIGINAL_TRANSPORT = Symbol("agent-flow.mock-original-transport");
 import { createDefaultPolicyResolver } from "../policies/index.mjs";
 import { executeTransport } from "../transports/index.mjs";
 
@@ -445,10 +446,18 @@ export class FlowEngine {
     const startedAt = new Date().toISOString();
     const t0 = Date.now();
 
+    const mockOriginalTransport =
+      typeof action?.[MOCK_ORIGINAL_TRANSPORT] === "string"
+        ? action[MOCK_ORIGINAL_TRANSPORT]
+        : null;
+
     const receipt = {
       actionId: action.id,
       stepId: ctx.stepId || action.id,
       transport: action.transport,
+      ...(mockOriginalTransport
+        ? { mock: true, originalTransport: mockOriginalTransport }
+        : {}),
       sideEffect,
       workspaceHash: preHash,
       hashSpecVersion: preHashObj.hashSpecVersion,
@@ -516,6 +525,8 @@ export class FlowEngine {
           AGENT_FLOW_STATE_DIR: this.runsDir,
         },
         homeDir: ctx.homeDir || this.homeDir,
+        params: ctx.params || {},
+        harness: ctx.harness || null,
         timeoutMs: ctx.timeoutMs ?? action.timeoutMs,
         signal: ctx.signal,
         iter: ctx.iter ?? null,
@@ -972,14 +983,17 @@ export class FlowEngine {
       return resolveExpressionValue(rawWith || {}, scope);
     };
 
-    const buildEffectiveStepPolicies = (step, action = null) => {
+    const buildEffectiveStepPolicies = (step, action = null, extraStepPolicies = null) => {
+      const scopedPolicies = Array.isArray(extraStepPolicies) ? extraStepPolicies : [];
       const merged = dedupList([
         ...wfPolicies,
         ...(Array.isArray(step.policies) ? step.policies : []),
+        ...scopedPolicies,
         ...(Array.isArray(action?.policies) ? action.policies : []),
       ]);
       const stepAttached = dedupList([
         ...(Array.isArray(step.policies) ? step.policies : []),
+        ...scopedPolicies,
         ...(Array.isArray(action?.policies) ? action.policies : []),
       ]);
       return {
@@ -1208,9 +1222,13 @@ export class FlowEngine {
             reason: `Unknown checkUses action: ${step.checkUses}`,
           });
         }
-        const { policies: loopCheckPolicies } = buildEffectiveStepPolicies(step, checkAction);
+        const { policies: loopCheckPolicies } = buildEffectiveStepPolicies(
+          step,
+          checkAction,
+          step.checkPolicies
+        );
         const { policies: loopFixPolicies } = fixAction
-          ? buildEffectiveStepPolicies(step, fixAction)
+          ? buildEffectiveStepPolicies(step, fixAction, step.fixPolicies)
           : { policies: [] };
         const loopKey = sha256Digest(
           canonicalJson({
@@ -1229,6 +1247,20 @@ export class FlowEngine {
             policies: dedupList([...loopCheckPolicies, ...loopFixPolicies]).map((p) =>
               typeof p === "string" ? p : p?.id || "inline"
             ),
+            ...(Array.isArray(step.checkPolicies) && step.checkPolicies.length > 0
+              ? {
+                  checkPolicies: loopCheckPolicies.map((p) =>
+                    typeof p === "string" ? p : p?.id || "inline"
+                  ),
+                }
+              : {}),
+            ...(Array.isArray(step.fixPolicies) && step.fixPolicies.length > 0
+              ? {
+                  fixPolicies: loopFixPolicies.map((p) =>
+                    typeof p === "string" ? p : p?.id || "inline"
+                  ),
+                }
+              : {}),
           })
         );
         if (tryIntraRunCasHit(loopKey, step)) {
@@ -1250,7 +1282,8 @@ export class FlowEngine {
 
           const { policies: checkPolicies, stepView: checkStepView } = buildEffectiveStepPolicies(
             step,
-            checkAction
+            checkAction,
+            step.checkPolicies
           );
 
           const beforeCheck = await this._runPolicies("beforeStep", checkPolicies, {
@@ -1336,14 +1369,15 @@ export class FlowEngine {
               producer: step.id,
               summary: deriveBlackboardSummary(checkAction, checkRes),
             });
-            receipts[step.id] = checkRes.receipt;
+            const loopReceipt = { ...checkRes.receipt, loopStepId: step.id };
+            receipts[step.id] = loopReceipt;
             recordEvent({
               type: "step.completed",
               stepId: step.id,
               stepKey: loopKey,
               outputKey: loopOutKey,
               outputRef: loopOutRef,
-              receipt: checkRes.receipt,
+              receipt: loopReceipt,
               iterations: iter,
             });
             break;
@@ -1388,7 +1422,8 @@ export class FlowEngine {
 
           const { policies: fixPolicies, stepView: fixStepView } = buildEffectiveStepPolicies(
             step,
-            fixAction
+            fixAction,
+            step.fixPolicies
           );
 
           const beforeFix = await this._runPolicies("beforeStep", fixPolicies, {

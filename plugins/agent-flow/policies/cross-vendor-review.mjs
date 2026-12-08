@@ -28,32 +28,44 @@ function matchesDiffHash(candidateHash, effectiveDiffHash) {
   return candidateHash === effectiveDiffHash;
 }
 
-function hasMatchingInRunReviewReceipt(receipts, effectiveDiffHash, headCommit, hostVendor) {
+function isCrossVendorMatch({ reviewerVendor, explicitCross, hostVendor }) {
+  const hasKnownHost = Boolean(hostVendor && hostVendor !== "unknown");
+  const hasKnownReviewer = Boolean(reviewerVendor && reviewerVendor !== "unknown");
+  if (hasKnownHost && hasKnownReviewer) {
+    return reviewerVendor !== hostVendor;
+  }
+  if (explicitCross !== null) {
+    return explicitCross;
+  }
+  return hasKnownReviewer;
+}
+
+function hasMatchingInRunReviewReceipt(receipts, effectiveDiffHash, hostVendor) {
   if (!receipts || typeof receipts !== "object") return false;
   for (const rec of Object.values(receipts)) {
     if (!rec || typeof rec !== "object") continue;
     if (rec.outcome !== "pass") continue;
     if (rec.blockingIssuesFound === true || rec.meta?.blockingIssuesFound === true) continue;
 
-    const recDiffHash = rec.diffHash || rec.meta?.diffHash || rec.output?.diffHash || null;
-    if (!matchesDiffHash(recDiffHash, effectiveDiffHash, headCommit)) continue;
+    const recDiffHash = rec.diffHash || rec.meta?.diffHash || null;
+    if (!matchesDiffHash(recDiffHash, effectiveDiffHash)) continue;
 
     const reviewerVendor = rec.reviewerVendor || rec.meta?.reviewerVendor || null;
-    const isCross =
-      rec.crossVendor === true ||
-      rec.meta?.crossVendor === true ||
-      (Boolean(reviewerVendor) &&
-        reviewerVendor !== "unknown" &&
-        (!hostVendor || hostVendor === "unknown" || reviewerVendor !== hostVendor));
+    const explicitCross =
+      typeof rec.crossVendor === "boolean"
+        ? rec.crossVendor
+        : typeof rec.meta?.crossVendor === "boolean"
+          ? rec.meta.crossVendor
+          : null;
 
-    if (isCross) {
+    if (isCrossVendorMatch({ reviewerVendor, explicitCross, hostVendor })) {
       return rec;
     }
   }
   return null;
 }
 
-function hasMatchingExternalAttestation(workspaceDir, effectiveDiffHash, headCommit, hostVendor, opts, env) {
+function hasMatchingExternalAttestation(workspaceDir, effectiveDiffHash, hostVendor, opts, env) {
   const roots = resolveGitRoots(workspaceDir);
   if (!roots.isGitRepo || !roots.mainRepoRoot) return null;
 
@@ -73,15 +85,11 @@ function hasMatchingExternalAttestation(workspaceDir, effectiveDiffHash, headCom
     if (ext.blockingIssuesFound === true) continue;
 
     const recHash = ext.diffHash || rec.workspaceSnapshot?.sourceCodeHash || null;
-    if (!matchesDiffHash(recHash, effectiveDiffHash, headCommit)) continue;
+    if (!matchesDiffHash(recHash, effectiveDiffHash)) continue;
 
     const reviewerVendor = ext.reviewerVendor || null;
-    const isCross =
-      ext.crossVendor === true ||
-      (Boolean(reviewerVendor) &&
-        reviewerVendor !== "unknown" &&
-        (!hostVendor || hostVendor === "unknown" || reviewerVendor !== hostVendor));
-    if (isCross) {
+    const explicitCross = typeof ext.crossVendor === "boolean" ? ext.crossVendor : null;
+    if (isCrossVendorMatch({ reviewerVendor, explicitCross, hostVendor })) {
       return entry;
     }
   }
@@ -115,7 +123,7 @@ export function createCrossVendorReviewPolicy(opts = {}) {
     }
 
     // 1. Check in-run workflow receipts
-    const inRun = hasMatchingInRunReviewReceipt(ctx?.receipts, effectiveDiffHash, snap.headCommit, hostVendor);
+    const inRun = hasMatchingInRunReviewReceipt(ctx?.receipts, effectiveDiffHash, hostVendor);
     if (inRun) {
       return { allow: true, source: "in-run-review-receipt", diffHash: effectiveDiffHash };
     }
@@ -147,7 +155,6 @@ export function createCrossVendorReviewPolicy(opts = {}) {
     const extHit = hasMatchingExternalAttestation(
       workspaceDir,
       effectiveDiffHash,
-      snap.headCommit,
       hostVendor,
       opts,
       env

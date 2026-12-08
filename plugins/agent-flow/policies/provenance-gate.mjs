@@ -223,13 +223,17 @@ function findPassingInRunReceipt(targetId, receipts, workspaceDir = null) {
   const isValidMatch = (rec) => {
     if (!rec || typeof rec !== "object") return false;
     if (rec.outcome !== "pass") return false;
-    if (rec.transport === "suspend") return false;
+    const effectiveTransport =
+      rec.mock === true && typeof rec.originalTransport === "string"
+        ? rec.originalTransport
+        : rec.transport;
+    if (rec.transport === "suspend" || effectiveTransport === "suspend") return false;
     const idMatch =
       rec.actionId === targetId ||
       rec.checkId === targetId ||
-      // Allow matching by stepId only for non-agent external/tool steps so an agent
-      // cannot spoof external tool provenance merely via its step name.
-      (rec.stepId === targetId && rec.transport !== "agent");
+      // Allow matching by stepId (or loopStepId) only for non-agent external/tool steps so
+      // an agent cannot spoof external tool provenance merely via its step name.
+      ((rec.stepId === targetId || rec.loopStepId === targetId) && effectiveTransport !== "agent");
     if (!idMatch) return false;
 
     if (workspaceDir) {

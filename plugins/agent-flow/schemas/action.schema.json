@@ -74,6 +74,23 @@
     "env": {
       "type": "object"
     },
+    "forwardOutputMeta": {
+      "type": ["boolean", "array"],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "reviewReceipt": {
+      "type": "boolean"
+    },
+    "enforceVerdict": {
+      "type": "boolean"
+    },
+    "hostVendor": {
+      "type": "string",
+      "minLength": 1
+    },
     "serverRef": {
       "type": "string",
       "minLength": 1

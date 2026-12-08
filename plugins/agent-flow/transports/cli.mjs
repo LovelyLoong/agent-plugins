@@ -22,6 +22,44 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024;
+const CLI_RESERVED_META_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "exitCode",
+  "signal",
+  "timedOut",
+  "aborted",
+  "durationMs",
+  "stderr",
+  "stdoutTruncated",
+  "stderrTruncated",
+  "bin",
+  "cwd",
+]);
+
+function extractForwardedOutputMeta(action, parsedOutput) {
+  const mode = action?.forwardOutputMeta;
+  if (mode !== true && !Array.isArray(mode)) return null;
+  if (!parsedOutput || typeof parsedOutput !== "object" || Array.isArray(parsedOutput)) return null;
+  const rawMeta = parsedOutput.meta;
+  if (!rawMeta || typeof rawMeta !== "object" || Array.isArray(rawMeta)) return null;
+
+  const allowSet = Array.isArray(mode)
+    ? new Set(mode.filter((k) => typeof k === "string" && k.trim().length > 0))
+    : null;
+
+  const merged = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(rawMeta)) {
+    if (CLI_RESERVED_META_KEYS.has(k)) continue;
+    if (allowSet && !allowSet.has(k)) continue;
+    if (v === undefined) continue;
+    merged[k] = v;
+    hasAny = true;
+  }
+  return hasAny ? merged : null;
+}
 
 function getByPath(obj, keyPath) {
   if (!obj || typeof obj !== "object") return undefined;
@@ -412,6 +450,7 @@ export async function execute(action, input = {}, ctx = {}) {
       }
 
       const ok = exitCode === 0;
+      const forwardedMeta = extractForwardedOutputMeta(action, parsedOutput);
       finish({
         ok,
         output: parsedOutput,
@@ -426,6 +465,7 @@ export async function execute(action, input = {}, ctx = {}) {
                   : `CLI process exited with code ${exitCode}.`),
             }),
         meta: {
+          ...(forwardedMeta || {}),
           exitCode,
           signal,
           durationMs,
