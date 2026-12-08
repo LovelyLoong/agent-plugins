@@ -877,6 +877,8 @@ describe("transports/agent", () => {
     });
     assert.equal(flagValue(leasedReadOnly.rawArgs, "--permission-mode"), "dontAsk");
     assert.equal(flagValue(leasedReadOnly.rawArgs, "--allowedTools"), "mcp__agent-flow-mcp__flow_invoke_tool");
+    // dontAsk honors settings allow rules, so file-edit tools are removed outright
+    assert.equal(flagValue(leasedReadOnly.rawArgs, "--disallowedTools"), "Edit,Write,NotebookEdit");
     assert.equal(leasedReadOnly.rawArgs.join(" ").includes(token), false);
     assert.ok(leasedReadOnly.stdinText.includes(token));
 
@@ -892,6 +894,7 @@ describe("transports/agent", () => {
     });
     assert.equal(flagValue(leasedWrite.rawArgs, "--permission-mode"), "acceptEdits");
     assert.equal(flagValue(leasedWrite.rawArgs, "--allowedTools"), "mcp__agent-flow-mcp__flow_invoke_tool");
+    assert.equal(leasedWrite.rawArgs.includes("--disallowedTools"), false);
 
     const leasedResume = ClaudeCliDriver.buildResumeCommand({
       target,
@@ -902,6 +905,7 @@ describe("transports/agent", () => {
     });
     assert.equal(flagValue(leasedResume.rawArgs, "--permission-mode"), "dontAsk");
     assert.equal(flagValue(leasedResume.rawArgs, "--allowedTools"), "mcp__agent-flow-mcp__flow_invoke_tool");
+    assert.equal(flagValue(leasedResume.rawArgs, "--disallowedTools"), "Edit,Write,NotebookEdit");
     assert.equal(flagValue(leasedResume.rawArgs, "--resume"), "sess-1");
 
     const malformed = ClaudeCliDriver.buildCommand({

@@ -9,8 +9,11 @@
  *   - allowedMcpTools (`<server>/<tool>`): granted as `--allowedTools mcp__<server>__<tool>`. Claude Code
  *     refuses every MCP call in plan mode, even allowlisted ones, so a read-only call that carries
  *     allowed MCP tools runs in dontAsk mode instead: read-only tools and the granted MCP tools work,
- *     anything that would need a permission prompt (Edit, Write, Bash, ...) is denied. MCP servers
- *     inherit this process's environment, so mcpEnvVars needs no Claude-specific flag.
+ *     anything that would need a permission prompt is denied. dontAsk still honors settings allow
+ *     rules, so that mode also passes `--disallowedTools Edit,Write,NotebookEdit` (deny beats allow);
+ *     a shell command runs only if read-only or pre-approved by settings, and the caller's read-only
+ *     workspace-hash check still applies. MCP servers inherit this process's environment, so
+ *     mcpEnvVars needs no Claude-specific flag.
  *   - Always spawns with shell: false via buildDirectSpawnSpec (unwraps npm .cmd shims directly to Node).
  *   - Parses system/init, assistant tool_use (omits toolError; AskUserQuestion -> needs_input),
  *     user tool_result (boolean toolError), structured error payloads, and result (preferring structured_output).
@@ -70,9 +73,16 @@ function resolvePermissionMode(target, dispatchAction, mcpToolNames = []) {
   return "acceptEdits";
 }
 
-function buildAllowedToolsArgs(mcpToolNames) {
-  // One comma-joined value: --allowedTools is variadic and would swallow a following positional.
-  return mcpToolNames.length > 0 ? ["--allowedTools", mcpToolNames.join(",")] : [];
+const FILE_EDIT_TOOLS = Object.freeze(["Edit", "Write", "NotebookEdit"]);
+
+function buildToolPermissionArgs(mcpToolNames, permMode) {
+  // One comma-joined value per flag: both flags are variadic and would swallow a following positional.
+  if (mcpToolNames.length === 0) return [];
+  const args = ["--allowedTools", mcpToolNames.join(",")];
+  if (permMode === "dontAsk") {
+    args.push("--disallowedTools", FILE_EDIT_TOOLS.join(","));
+  }
+  return args;
 }
 
 function buildExtraDirArgs(extraDirs) {
@@ -146,7 +156,7 @@ function buildCommand({
     "--verbose",
     "--permission-mode",
     permMode,
-    ...buildAllowedToolsArgs(mcpToolNames),
+    ...buildToolPermissionArgs(mcpToolNames, permMode),
     ...(persistSession === false ? ["--no-session-persistence"] : []),
     ...(target?.model ? ["--model", String(target.model)] : []),
     ...(effort ? ["--effort", String(effort)] : []),
@@ -193,7 +203,7 @@ function buildResumeCommand({
     "--verbose",
     "--permission-mode",
     permMode,
-    ...buildAllowedToolsArgs(mcpToolNames),
+    ...buildToolPermissionArgs(mcpToolNames, permMode),
     ...(target?.model ? ["--model", String(target.model)] : []),
     ...(effort ? ["--effort", String(effort)] : []),
     ...(schemaJsonInline ? ["--json-schema", schemaJsonInline] : []),

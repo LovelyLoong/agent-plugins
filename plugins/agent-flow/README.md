@@ -230,7 +230,7 @@ The dispatched CLI must have `agent-flow-mcp` registered (`scripts/install.mjs` 
 |---|---|
 | Codex CLI | `approval_mode="approve"` for that one tool, plus `env_vars` so the server sees `AGENT_FLOW_HOME` / `AGENT_FLOW_STATE_DIR` |
 | Antigravity | a `--settings` permission allow rule for that one tool |
-| Claude Code | `--allowedTools mcp__agent-flow-mcp__flow_invoke_tool`. Claude Code blocks every MCP call in `plan` mode, so a read-only step that holds a lease runs in `dontAsk` mode instead: read-only tools and the granted tool work, edits and shell commands are denied. MCP servers inherit the environment, so no env forwarding is needed. |
+| Claude Code | `--allowedTools mcp__agent-flow-mcp__flow_invoke_tool`. Claude Code blocks every MCP call in `plan` mode, so a read-only step that holds a lease runs in `dontAsk` mode instead: read-only tools and the granted tool work, and anything that would need a permission prompt is denied. Because `dontAsk` still honors settings allow rules, `Edit`, `Write` and `NotebookEdit` are also passed as `--disallowedTools`; a shell command runs only if it is read-only or pre-approved by settings, and the built-in read-only workspace check still fails the step if anything changed. MCP servers inherit the environment, so no env forwarding is needed. |
 
 ---
 
