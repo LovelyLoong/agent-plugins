@@ -49,19 +49,24 @@ function createTempUnityRepo(label = "u") {
 }
 
 class StdioMcpClient {
-  constructor(args = []) {
+  constructor(args = [], envExtra = {}) {
     this.child = spawn(process.execPath, [SERVER_PATH, ...args], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env },
+      env: { ...process.env, ...envExtra },
     });
     this.nextId = 1;
     this.pending = new Map();
+    this.notifications = [];
     this.stderrLogs = [];
     this.rl = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.rl.on("line", (line) => {
       const t = line.trim();
       if (!t) return;
       const msg = JSON.parse(t);
+      if (msg.id === undefined && typeof msg.method === "string") {
+        this.notifications.push(msg);
+        return;
+      }
       if (msg.id !== undefined && this.pending.has(msg.id)) {
         const { resolve } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -92,8 +97,12 @@ class StdioMcpClient {
     this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
   }
 
-  async callTool(name, args = {}) {
-    const resp = await this.request("tools/call", { name, arguments: args });
+  async callTool(name, args = {}, { progressToken = undefined } = {}) {
+    const params =
+      progressToken !== undefined
+        ? { name, arguments: args, _meta: { progressToken } }
+        : { name, arguments: args };
+    const resp = await this.request("tools/call", params);
     assert.equal(resp.error, undefined, `Unexpected JSON-RPC error on ${name}: ${JSON.stringify(resp.error)}`);
     return { raw: resp.result, isError: Boolean(resp.result.isError), payload: resp.result.structuredContent };
   }
@@ -546,4 +555,51 @@ test("5. Cancelling async job during phase='acquiring' reaps worker, lease, and 
 
   fs.rmSync(base, { recursive: true, force: true });
   assert.equal(fs.existsSync(base), false, "Temp repo dir must remove cleanly with zero EBUSY after acquiring-cancel test");
+});
+
+test("6. MCP notifications/progress heartbeats emit only when _meta.progressToken is supplied and stop on completion", async () => {
+  const { base, repoDir, stateDir, receiptDir } = createTempUnityRepo("prog");
+  const client = new StdioMcpClient(
+    [
+      "--driver", "mock",
+      "--mock-delay-ms", "450",
+      "--repo", repoDir,
+      "--state-dir", stateDir,
+      "--receipt-dir", receiptDir,
+    ],
+    { UNITY_POOL_PROGRESS_INTERVAL_MS: "100" }
+  );
+
+  try {
+    await client.request("initialize", { protocolVersion: "2024-11-05" });
+
+    // 1. Without progressToken -> 0 progress notifications
+    client.notifications.length = 0;
+    const noTok = await client.callTool("unity_pool_run", { steps: [{ operation: "compile" }] });
+    assert.equal(noTok.isError, false, JSON.stringify(noTok.payload));
+    assert.equal(client.notifications.filter((n) => n.method === "notifications/progress").length, 0);
+
+    // 2. With _meta.progressToken -> strictly incrementing notifications stopped on completion
+    client.notifications.length = 0;
+    const withTok = await client.callTool(
+      "unity_pool_run",
+      { steps: [{ operation: "compile" }] },
+      { progressToken: "tok-up-1" }
+    );
+    assert.equal(withTok.isError, false, JSON.stringify(withTok.payload));
+    const progs = client.notifications.filter((n) => n.method === "notifications/progress");
+    assert.ok(progs.length >= 2, `expected >= 2 progress notifications, got ${progs.length}`);
+    let prev = 0;
+    for (const n of progs) {
+      assert.equal(n.params.progressToken, "tok-up-1");
+      assert.ok(n.params.progress > prev);
+      prev = n.params.progress;
+    }
+    const countAtReturn = progs.length;
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(client.notifications.filter((n) => n.method === "notifications/progress").length, countAtReturn);
+  } finally {
+    await client.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });

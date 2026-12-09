@@ -5,10 +5,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { writeJsonAtomic } from "./fs-lock.mjs";
 import { computeRepoKey } from "./receipt-store.mjs";
-import { normKey, normSlash, readProjectUnityVersion } from "./process-scan.mjs";
+import { execGitSync, normKey, normSlash, readProjectUnityVersion } from "./process-scan.mjs";
 
 export function getStateBaseDir(override = null) {
   return (
@@ -266,9 +265,8 @@ export function listKnownWorktrees(mainRepoRoot, cfg) {
   }
 
   try {
-    const raw = execFileSync("git", ["--no-optional-locks", "-C", mainRepoRoot, "worktree", "list", "--porcelain"], {
+    const raw = execGitSync(["--no-optional-locks", "-C", mainRepoRoot, "worktree", "list", "--porcelain"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
     });
     for (const line of raw.split(/\r?\n/)) {
       if (!line.startsWith("worktree ")) continue;
@@ -297,9 +295,8 @@ export function cleanSideEffects(slotPath, cfg) {
     const abs = path.join(slotPath, rel);
     try {
       if (rule.mode === "restore-or-delete") {
-        const st = execFileSync("git", ["--no-optional-locks", "-C", slotPath, "status", "--porcelain", "--", rel], {
+        const st = execGitSync(["--no-optional-locks", "-C", slotPath, "status", "--porcelain", "--", rel], {
           encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
         }).trim();
         if (st.startsWith("??")) {
           fs.rmSync(abs, { force: true });
@@ -308,34 +305,26 @@ export function cleanSideEffects(slotPath, cfg) {
           }
           cleaned.push(`${rel} (untracked)`);
         } else if (st) {
-          execFileSync("git", ["-C", slotPath, "checkout", "--", rel], { stdio: ["ignore", "pipe", "pipe"] });
+          execGitSync(["-C", slotPath, "checkout", "--", rel]);
           cleaned.push(`${rel} (restored)`);
         }
       } else if (rule.mode === "restore-if-crlf-only") {
         if (!fs.existsSync(abs)) continue;
-        const rawOut = execFileSync(
-          "git",
+        const rawOut = execGitSync(
           ["--no-optional-locks", "-C", slotPath, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--", rel],
-          {
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
-          }
+          { encoding: "utf8" }
         );
         const statusEntries = rawOut.split("\0").filter(Boolean);
         if (statusEntries.length !== 1) continue;
         // Require strictly unstaged working-tree modification (" M") with zero staged index change (X === " ").
         const xy = statusEntries[0].slice(0, 2);
         if (xy !== " M") continue;
-        const diff = execFileSync(
-          "git",
+        const diff = execGitSync(
           ["--no-optional-locks", "-C", slotPath, "diff", "HEAD", "--ignore-cr-at-eol", "--", rel],
-          {
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
-          }
+          { encoding: "utf8" }
         ).trim();
         if (!diff) {
-          execFileSync("git", ["-C", slotPath, "checkout", "--", rel], { stdio: ["ignore", "pipe", "pipe"] });
+          execGitSync(["-C", slotPath, "checkout", "--", rel]);
           cleaned.push(`${rel} (CRLF-only)`);
         }
       }
@@ -371,19 +360,24 @@ export function inspectSlotBorrowSafety(slot, state, runningProcs, cfg) {
   }
 
   try {
-    const branch = execFileSync("git", ["--no-optional-locks", "-C", slot.path, "symbolic-ref", "-q", "--short", "HEAD"], {
+    const branch = execGitSync(["--no-optional-locks", "-C", slot.path, "symbolic-ref", "-q", "--short", "HEAD"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
     if (branch) return { safe: false, tainted: false, reason: `checked_out_branch (${branch})` };
   } catch {}
 
   try {
-    const statusBuf = execFileSync(
-      "git",
-      ["--no-optional-locks", "-C", slot.path, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"],
-      { stdio: ["ignore", "pipe", "pipe"] }
-    );
+    const statusBuf = execGitSync([
+      "--no-optional-locks",
+      "-C",
+      slot.path,
+      "-c",
+      "core.quotepath=false",
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "-uall",
+    ]);
     const entries = statusBuf.toString("utf8").split("\0").filter(Boolean);
     const restoreOrDelete = new Set(
       (cfg.sideEffectRules || []).filter((r) => r.mode === "restore-or-delete").map((r) => r.path.replace(/\\/g, "/"))
@@ -400,13 +394,9 @@ export function inspectSlotBorrowSafety(slot, state, runningProcs, cfg) {
       if (xy.includes("R") || xy.includes("C")) i++;
       if (restoreOrDelete.has(rel)) continue;
       if (crlfOnly.has(rel) && xy === " M") {
-        const realDiff = execFileSync(
-          "git",
+        const realDiff = execGitSync(
           ["--no-optional-locks", "-C", slot.path, "diff", "HEAD", "--ignore-cr-at-eol", "--", rel],
-          {
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
-          }
+          { encoding: "utf8" }
         ).trim();
         if (!realDiff) continue;
       }

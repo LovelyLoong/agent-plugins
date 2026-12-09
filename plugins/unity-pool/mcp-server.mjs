@@ -23,6 +23,80 @@ export const SERVER_INFO = Object.freeze({
   version: "1.0.0",
 });
 
+const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
+const PROGRESS_TRACKED_TOOLS = new Set([
+  "unity_pool_run",
+  "unity_pool_acquire",
+  "unity_pool_exec",
+  "unity_pool_doctor",
+  "unity_pool_release",
+]);
+
+function resolveProgressIntervalMs(override, env = process.env) {
+  const raw = override ?? env?.UNITY_POOL_PROGRESS_INTERVAL_MS;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) {
+    return Math.max(50, Math.floor(n));
+  }
+  return DEFAULT_PROGRESS_INTERVAL_MS;
+}
+
+function createProgressReporter(progressToken, notify, { intervalMs = DEFAULT_PROGRESS_INTERVAL_MS, initialMessage = "working" } = {}) {
+  const validToken = typeof progressToken === "string" || typeof progressToken === "number";
+  if (!validToken || typeof notify !== "function") {
+    return {
+      active: false,
+      emit() {},
+      setMessage() {},
+      stop() {},
+    };
+  }
+  let seq = 0;
+  let stopped = false;
+  let currentMessage = String(initialMessage || "working");
+  const startedAt = Date.now();
+
+  const emit = (message) => {
+    if (stopped) return;
+    if (typeof message === "string" && message.trim()) {
+      currentMessage = message.trim();
+    }
+    seq += 1;
+    const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+    try {
+      notify({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: {
+          progressToken,
+          progress: seq,
+          message: `${currentMessage} (${elapsedSec}s)`,
+        },
+      });
+    } catch {}
+  };
+
+  const setMessage = (message) => {
+    if (typeof message === "string" && message.trim()) {
+      currentMessage = message.trim();
+    }
+  };
+
+  const timer = setInterval(() => emit(), Math.max(50, Math.floor(intervalMs)));
+  timer.unref?.();
+
+  return {
+    active: true,
+    emit,
+    setMessage,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
+}
+
 const STEP_SCHEMA = {
   oneOf: [
     { type: "string", minLength: 1 },
@@ -299,13 +373,14 @@ function validateToolArgs(toolName, args) {
 }
 
 export class UnityPoolMcpServer {
-  constructor({ broker, defaultRepo = null }) {
+  constructor({ broker, defaultRepo = null, progressIntervalMs = null }) {
     this.broker = broker;
     this.defaultRepo = defaultRepo;
+    this.progressIntervalMs = resolveProgressIntervalMs(progressIntervalMs, process.env);
     this.initialized = false;
   }
 
-  async handleMessage(msg) {
+  async handleMessage(msg, { notify = null } = {}) {
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
       return {
         jsonrpc: "2.0",
@@ -342,6 +417,13 @@ export class UnityPoolMcpServer {
         const toolName = msg.params?.name;
         const toolArgs = validateToolArgs(toolName, msg.params?.arguments);
         const merged = { ...(this.defaultRepo ? { repo: this.defaultRepo } : {}), ...toolArgs };
+        const progressToken = msg.params?._meta?.progressToken;
+        const progress = PROGRESS_TRACKED_TOOLS.has(toolName)
+          ? createProgressReporter(progressToken, notify, {
+              intervalMs: this.progressIntervalMs,
+              initialMessage: toolName,
+            })
+          : null;
         let payload;
         let isError = false;
 
@@ -351,7 +433,17 @@ export class UnityPoolMcpServer {
               payload = await this.broker.status(merged);
               break;
             case "unity_pool_run":
-              payload = await this.broker.run(merged);
+              payload = await this.broker.run({
+                ...merged,
+                ...(progress?.active
+                  ? {
+                      onPhase: (phase, meta = null) => {
+                        const slot = meta?.slotId ? ` slot=${meta.slotId}` : "";
+                        progress.setMessage(`unity_pool_run phase=${phase}${slot}`);
+                      },
+                    }
+                  : {}),
+              });
               isError = !payload.ok;
               break;
             case "unity_pool_acquire":
@@ -388,6 +480,8 @@ export class UnityPoolMcpServer {
             error: toolErr.message || String(toolErr),
             details: toolErr.details || {},
           };
+        } finally {
+          progress?.stop();
         }
 
         return {
@@ -467,6 +561,11 @@ export function startStdioServer(argv = process.argv.slice(2)) {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const inflight = new Set();
 
+  const writeFrame = (obj) => {
+    if (!obj) return;
+    process.stdout.write(`${JSON.stringify(obj)}\n`);
+  };
+
   // Dispatch JSON-RPC requests concurrently so slow tools NEVER block ping / status / job_status / cancel!
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -476,11 +575,11 @@ export function startStdioServer(argv = process.argv.slice(2)) {
       try {
         msg = JSON.parse(trimmed);
       } catch {
-        process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`);
+        writeFrame({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
         return;
       }
-      const resp = await server.handleMessage(msg);
-      if (resp) process.stdout.write(`${JSON.stringify(resp)}\n`);
+      const resp = await server.handleMessage(msg, { notify: writeFrame });
+      if (resp) writeFrame(resp);
     })();
     inflight.add(p);
     p.finally(() => inflight.delete(p));

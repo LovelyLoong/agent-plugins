@@ -8,8 +8,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
-import { normKey, normSlash } from "./process-scan.mjs";
+import { spawnSync } from "node:child_process";
+import { execGitSync, normKey, normSlash } from "./process-scan.mjs";
 import { cleanSideEffects, inspectSlotBorrowSafety } from "./slots.mjs";
 import { computeWorkspaceHash } from "./workspace-hash.mjs";
 
@@ -37,13 +37,10 @@ export function ensurePoolWorktreeInitialized(mainRepoRoot, slotPath, cfg, runni
   let created = false;
   let headSha = null;
   if (!fs.existsSync(path.join(slotPath, ".git"))) {
-    headSha = execFileSync("git", ["--no-optional-locks", "-C", mainRepoRoot, "rev-parse", "HEAD"], {
+    headSha = execGitSync(["--no-optional-locks", "-C", mainRepoRoot, "rev-parse", "HEAD"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    execFileSync("git", ["-C", mainRepoRoot, "worktree", "add", "--detach", slotPath, headSha], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    execGitSync(["-C", mainRepoRoot, "worktree", "add", "--detach", slotPath, headSha]);
     created = true;
 
     // Optional Library warm-copy on Windows when main Unity is idle. Library lives next to the
@@ -77,15 +74,12 @@ export function resetBorrowedSlot(dstSlotPath, mainRepoRoot, cfg) {
     return { ok: true, error: null };
   }
   try {
-    const headSha = execFileSync("git", ["--no-optional-locks", "-C", mainRepoRoot, "rev-parse", "HEAD"], {
+    const headSha = execGitSync(["--no-optional-locks", "-C", mainRepoRoot, "rev-parse", "HEAD"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    execFileSync("git", ["-C", dstSlotPath, "reset", "--hard"], { stdio: ["ignore", "pipe", "pipe"] });
-    execFileSync("git", ["-C", dstSlotPath, "clean", "-fd"], { stdio: ["ignore", "pipe", "pipe"] });
-    execFileSync("git", ["-C", dstSlotPath, "checkout", "--detach", "--force", headSha], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    execGitSync(["-C", dstSlotPath, "reset", "--hard"]);
+    execGitSync(["-C", dstSlotPath, "clean", "-fd"]);
+    execGitSync(["-C", dstSlotPath, "checkout", "--detach", "--force", headSha]);
     const se = cleanSideEffects(dstSlotPath, cfg);
     if (!se.ok) {
       return {
@@ -150,39 +144,41 @@ export function syncWorkingTreeToSlot(
     }
   }
 
-  const srcHead = execFileSync("git", ["--no-optional-locks", "-C", srcRoot, "rev-parse", "HEAD"], {
+  const srcHead = execGitSync(["--no-optional-locks", "-C", srcRoot, "rev-parse", "HEAD"], {
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 
   const skipReset = Boolean(freshlyCreated && freshHeadSha && freshHeadSha === srcHead);
 
   try {
     if (!skipReset) {
-      execFileSync("git", ["-C", dstSlotPath, "reset", "--hard"], { stdio: ["ignore", "pipe", "pipe"] });
-      execFileSync("git", ["-C", dstSlotPath, "clean", "-fd"], { stdio: ["ignore", "pipe", "pipe"] });
-      execFileSync("git", ["-C", dstSlotPath, "checkout", "--detach", "--force", srcHead], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      execGitSync(["-C", dstSlotPath, "reset", "--hard"]);
+      execGitSync(["-C", dstSlotPath, "clean", "-fd"]);
+      execGitSync(["-C", dstSlotPath, "checkout", "--detach", "--force", srcHead]);
     }
 
-    const patchBuf = execFileSync("git", ["--no-optional-locks", "-C", srcRoot, "diff", srcHead, "--binary"], {
+    const patchBuf = execGitSync(["--no-optional-locks", "-C", srcRoot, "diff", srcHead, "--binary"], {
       maxBuffer: 128 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
     });
     if (patchBuf.length > 0) {
-      execFileSync("git", ["-C", dstSlotPath, "apply", "--binary", "--whitespace=nowarn"], {
+      execGitSync(["-C", dstSlotPath, "apply", "--binary", "--whitespace=nowarn"], {
         input: patchBuf,
         maxBuffer: 128 * 1024 * 1024,
         stdio: ["pipe", "pipe", "pipe"],
       });
     }
 
-    const untrackedBuf = execFileSync(
-      "git",
-      ["--no-optional-locks", "-C", srcRoot, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"],
-      { stdio: ["ignore", "pipe", "pipe"] }
-    );
+    const untrackedBuf = execGitSync([
+      "--no-optional-locks",
+      "-C",
+      srcRoot,
+      "-c",
+      "core.quotepath=false",
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
     const excludes = [
       ...(cfg.syncExcludePaths || []),
       ...(hashPolicy?.ignorePaths || []),

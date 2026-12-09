@@ -14,10 +14,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { asyncSleep, isPidAlive, withStateLock, withStateLockAsync, writeJsonAtomic } from "./fs-lock.mjs";
-import { killProcessTree, normKey, normSlash, readProjectUnityVersion, resolveGitRoots } from "./process-scan.mjs";
+import { execGitSync, killProcessTree, normKey, normSlash, readProjectUnityVersion, resolveGitRoots } from "./process-scan.mjs";
 import {
   appendAttestationReceipt,
   findReceiptById,
@@ -1436,9 +1436,8 @@ export class PoolBroker {
 
     if (process.platform === "win32") {
       try {
-        const lp = execFileSync("git", ["--no-optional-locks", "-C", ctx.mainRepoRoot, "config", "--get", "core.longpaths"], {
+        const lp = execGitSync(["--no-optional-locks", "-C", ctx.mainRepoRoot, "config", "--get", "core.longpaths"], {
           encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
         })
           .trim()
           .toLowerCase();
@@ -1795,9 +1794,7 @@ export class PoolBroker {
                 taintReason = `cancel_half_built_worktree_rm_failed: ${rmErr.message || String(rmErr)}`;
               }
               try {
-                execFileSync("git", ["-C", ctx.mainRepoRoot, "worktree", "prune"], {
-                  stdio: ["ignore", "pipe", "pipe"],
-                });
+                execGitSync(["-C", ctx.mainRepoRoot, "worktree", "prune"]);
               } catch {}
             } else if (hasGit) {
               const rb = resetBorrowedSlot(v.slotPath, ctx.mainRepoRoot, ctx.cfg);

@@ -7,7 +7,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execGitSync } from "./process-scan.mjs";
 
 export const HASH_SPEC_VERSION = "ws-hash/v1";
 
@@ -164,16 +164,21 @@ export function computeWorkspaceHash(repoRoot, policy = {}) {
   const { canonical } = canonicalizeHashPolicy(policy);
   const crlfSet = new Set(canonical.crlfTolerantPaths);
 
-  const headCommit = execFileSync("git", ["--no-optional-locks", "-C", repoRoot, "rev-parse", "HEAD"], {
+  const headCommit = execGitSync(["--no-optional-locks", "-C", repoRoot, "rev-parse", "HEAD"], {
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 
-  const statusBuf = execFileSync(
-    "git",
-    ["--no-optional-locks", "-C", repoRoot, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"],
-    { stdio: ["ignore", "pipe", "pipe"] }
-  );
+  const statusBuf = execGitSync([
+    "--no-optional-locks",
+    "-C",
+    repoRoot,
+    "-c",
+    "core.quotepath=false",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "-uall",
+  ]);
 
   const rawEntries = statusBuf.toString("utf8").split("\0").filter(Boolean);
   const entries = [];
@@ -189,10 +194,9 @@ export function computeWorkspaceHash(repoRoot, policy = {}) {
     if (!rel || isIgnoredByPolicy(rel, canonical.ignorePaths)) continue;
     if (crlfSet.has(rel)) {
       try {
-        const realDiff = execFileSync(
-          "git",
+        const realDiff = execGitSync(
           ["--no-optional-locks", "-C", repoRoot, "diff", "HEAD", "--ignore-cr-at-eol", "--", rel],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+          { encoding: "utf8" }
         ).trim();
         if (!realDiff) continue;
       } catch {}

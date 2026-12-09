@@ -8,6 +8,52 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
 
+const TRANSIENT_GIT_ERRNO_CODES = new Set(["EAGAIN", "EMFILE", "ENFILE", "EBUSY"]);
+const WIN32_DLL_INIT_FAILED_U32 = 0xc0000142;
+
+function sleepSyncMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, Math.floor(ms)));
+}
+
+function isTransientGitSpawnFailure(err, platform = process.platform) {
+  if (!err || typeof err !== "object") return false;
+  if (typeof err.code === "string" && TRANSIENT_GIT_ERRNO_CODES.has(err.code)) return true;
+  if (Number.isInteger(err.status) && err.status !== 0) {
+    const u32 = err.status >>> 0;
+    if (u32 === WIN32_DLL_INIT_FAILED_U32) return true;
+    if (platform === "win32" && u32 >= 0xc0000000) {
+      const stderrText = Buffer.isBuffer(err.stderr)
+        ? err.stderr.toString("utf8").trim()
+        : String(err.stderr || "").trim();
+      const stdoutText = Buffer.isBuffer(err.stdout)
+        ? err.stdout.toString("utf8").trim()
+        : String(err.stdout || "").trim();
+      if (!stderrText && !stdoutText) return true;
+    }
+  }
+  return false;
+}
+
+export function execGitSync(args, options = {}) {
+  const effectiveOpts = {
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    ...options,
+  };
+  const backoffs = [25, 75, 150];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return execFileSync("git", args, effectiveOpts);
+    } catch (err) {
+      if (attempt < backoffs.length && isTransientGitSpawnFailure(err)) {
+        sleepSyncMs(backoffs[attempt]);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 export function normSlash(p) {
   return path.resolve(p).replace(/\\/g, "/").replace(/\/+$/, "");
 }
@@ -19,14 +65,12 @@ export function normKey(p) {
 
 export function resolveGitRoots(startDir = process.cwd()) {
   try {
-    const topRaw = execFileSync("git", ["--no-optional-locks", "-C", startDir, "rev-parse", "--show-toplevel"], {
+    const topRaw = execGitSync(["--no-optional-locks", "-C", startDir, "rev-parse", "--show-toplevel"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    const commonRaw = execFileSync(
-      "git",
+    const commonRaw = execGitSync(
       ["--no-optional-locks", "-C", startDir, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+      { encoding: "utf8" }
     ).trim();
     const cwdRoot = normSlash(topRaw);
     const commonGitDir = normSlash(commonRaw);

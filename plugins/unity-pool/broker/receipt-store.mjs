@@ -12,10 +12,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { withStateLock } from "./fs-lock.mjs";
 import { HASH_SPEC_VERSION, canonicalJson } from "./workspace-hash.mjs";
-import { normKey, normSlash } from "./process-scan.mjs";
+import { execGitSync, normKey, normSlash } from "./process-scan.mjs";
 
 export const RECEIPT_SCHEMA_VERSION = "1.0.0";
 export const TOOL_ID = "unity-pool-mcp";
@@ -125,9 +124,8 @@ export function appendAttestationReceipt(storeDir, entry) {
   let headCommit = entry.headCommit || null;
   if (!headCommit) {
     try {
-      headCommit = execFileSync("git", ["--no-optional-locks", "-C", executedPath, "rev-parse", "HEAD"], {
+      headCommit = execGitSync(["--no-optional-locks", "-C", executedPath, "rev-parse", "HEAD"], {
         encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
       }).trim();
     } catch {
       headCommit = "0000000";
