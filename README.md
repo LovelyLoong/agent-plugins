@@ -90,7 +90,7 @@ node ~/.agent-plugins/scripts/install.mjs --uninstall
 
 See [`plugins/agent-flow/README.md`](plugins/agent-flow/README.md) for full documentation and JSON examples.
 
-- **10 MCP Tools (`agent-flow-mcp`)**: `flow_list_actions`, `flow_list_workflows`, `flow_save_action`, `flow_save_workflow`, `flow_validate`, `flow_test` (zero-token `--mock` sandbox), `flow_run`, `flow_resume`, `flow_status`, and `flow_invoke_tool` (Scoped Capability Gateway for step-scoped `allowedTools` leases).
+- **11 MCP Tools (`agent-flow-mcp`)**: `flow_list_actions`, `flow_list_workflows`, `flow_save_action`, `flow_save_workflow`, `flow_validate`, `flow_test` (zero-token `--mock` sandbox), `flow_run`, `flow_submit` (non-blocking detached background runner), `flow_resume`, `flow_status` (with live `active`/`stale`/`resumable` process liveness), and `flow_invoke_tool` (Scoped Capability Gateway for step-scoped `allowedTools` leases).
 - **6 Open-Ended Protocol-Family Transports**: `cli`, `mcp`, `http`, `agent`, `module`, and `composite` — bind any local tool, stdio MCP server, REST API, heterogeneous model, ESM transform, or nested sub-workflow with zero engine changes.
 - **3-Tier Overlay Registry**: `builtin < user (~/.config/agent-flow/, $AGENT_FLOW_HOME, zero repo pollution) < project (<repo>/.agent-flow/)`. Defaults to `user` scope so personal recipes work across all repos without dirtying Git.
 - **`<=2KB` `HandoffCapsule v1` Cross-Harness Resume**: `suspend` gates emit a bounded `<= 2048` UTF-8 byte capsule (`question`, `options`, pass-by-reference `artifacts`, `verifiedEvidence`, `nextCommand`). Resume from any harness using only `runId` + `signal`, backed by an out-of-repo durable event log and **100% CAS skip-on-resume** for completed steps.

@@ -2,18 +2,20 @@
 /**
  * Standard Standalone MCP Server (Stdio JSON-RPC 2.0) for Agent Flow (`agent-flow-mcp`).
  *
- * Exposes all 10 tools:
+ * Exposes all 11 tools:
  *   flow_list_actions, flow_list_workflows, flow_save_action, flow_save_workflow,
- *   flow_validate, flow_test, flow_run, flow_resume, flow_status, flow_invoke_tool
+ *   flow_validate, flow_test, flow_run, flow_submit, flow_resume, flow_status, flow_invoke_tool
  *
  * Guarantees:
  *  - Stdout purity: ONLY newline-delimited JSON-RPC 2.0 frames are written to process.stdout.
  *  - Non-blocking concurrent JSON-RPC dispatch via `inFlight` Promise Set so slow runs never
  *    block `ping`, `flow_status`, or `flow_invoke_tool`.
+ *  - Standard MCP `notifications/progress` heartbeats when callers supply `_meta.progressToken`.
  *  - Scoped Capability Gateway (`flow_invoke_tool`) validates & consumes step-scoped lease
  *    tokens via `LeaseManager` and executes actions through `FlowEngine.execAction()` so
  *    RO guards, compensation hooks, and event-log provenance always apply.
  */
+import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -34,6 +36,74 @@ import { assertSafeId, createDefaultRegistry } from "./core/registry.mjs";
 import { validateAction, validateWorkflow } from "./core/validator.mjs";
 import { computeActionDigest, LeaseManager } from "./gateway/lease-manager.mjs";
 import { createDefaultPolicyResolver } from "./policies/index.mjs";
+
+const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
+const PROGRESS_TRACKED_TOOLS = new Set(["flow_run", "flow_resume", "flow_invoke_tool", "flow_test"]);
+
+function resolveProgressIntervalMs(override, env = process.env) {
+  const raw = override ?? env?.AGENT_FLOW_PROGRESS_INTERVAL_MS;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) {
+    return Math.max(50, Math.floor(n));
+  }
+  return DEFAULT_PROGRESS_INTERVAL_MS;
+}
+
+function createProgressReporter(progressToken, notify, { intervalMs = DEFAULT_PROGRESS_INTERVAL_MS, initialMessage = "running" } = {}) {
+  const validToken = typeof progressToken === "string" || typeof progressToken === "number";
+  if (!validToken || typeof notify !== "function") {
+    return {
+      active: false,
+      emit() {},
+      setMessage() {},
+      stop() {},
+    };
+  }
+  let seq = 0;
+  let stopped = false;
+  let currentMessage = String(initialMessage || "running");
+  const startedAt = Date.now();
+
+  const emit = (message) => {
+    if (stopped) return;
+    if (typeof message === "string" && message.trim()) {
+      currentMessage = message.trim();
+    }
+    seq += 1;
+    const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+    try {
+      notify({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: {
+          progressToken,
+          progress: seq,
+          message: `${currentMessage} (${elapsedSec}s)`,
+        },
+      });
+    } catch {}
+  };
+
+  const setMessage = (message) => {
+    if (typeof message === "string" && message.trim()) {
+      currentMessage = message.trim();
+    }
+  };
+
+  const timer = setInterval(() => emit(), Math.max(50, Math.floor(intervalMs)));
+  timer.unref?.();
+
+  return {
+    active: true,
+    emit,
+    setMessage,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
+}
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const SERVER_INFO = Object.freeze({
@@ -190,6 +260,33 @@ export const TOOL_DEFINITIONS = Object.freeze([
     },
   },
   {
+    name: "flow_submit",
+    description:
+      "Submit a non-blocking durable workflow run in a detached background worker and return runId immediately (immune to client MCP call timeouts; poll with flow_status and resume with flow_resume). Workflows with triggerMode='manual' require manualConfirm: true ONLY when explicitly requested by the user.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["workflowId"],
+      properties: {
+        workflowId: { type: "string", minLength: 1 },
+        params: { type: "object", default: {} },
+        runId: { type: "string", minLength: 1 },
+        harness: { type: "string", default: "mcp" },
+        manualConfirm: {
+          type: "boolean",
+          default: false,
+          description:
+            "Required (true) to submit any workflow with triggerMode='manual'. Set true ONLY when the user explicitly requested running this workflow manually in the current conversation; NEVER set true proactively.",
+        },
+        workspaceDir: { type: "string" },
+        runsDir: { type: "string" },
+        homeDir: { type: "string" },
+        maxCompositeDepth: { type: "integer", minimum: 1, default: 5 },
+        allowExternalStateDir: { type: "boolean", default: false },
+      },
+    },
+  },
+  {
     name: "flow_resume",
     description:
       "Resume a suspended workflow run from any harness using only runId + signal (loads workflowId, params, and workspaceDir from meta.json; 100% CAS skip of completed steps).",
@@ -333,6 +430,7 @@ export class AgentFlowMcpServer {
     agentHandler = null,
     extraLayers = null,
     allowExternalStateDir = false,
+    progressIntervalMs = null,
   } = {}) {
     this.defaultWorkspaceDir = defaultWorkspaceDir ? path.resolve(defaultWorkspaceDir) : null;
     this.env = env || process.env;
@@ -350,6 +448,7 @@ export class AgentFlowMcpServer {
     this.agentHandler = agentHandler || null;
     this.extraLayers = extraLayers || null;
     this.allowExternalStateDir = Boolean(allowExternalStateDir);
+    this.progressIntervalMs = resolveProgressIntervalMs(progressIntervalMs, this.env);
     this.initialized = false;
     this.activeRequests = new Map();
   }
@@ -424,7 +523,7 @@ export class AgentFlowMcpServer {
     });
   }
 
-  async invokeTool(toolName, rawArgs = {}, { signal = null } = {}) {
+  async invokeTool(toolName, rawArgs = {}, { signal = null, progress = null } = {}) {
     const args = validateToolArgs(toolName, rawArgs);
     const homeDir = this._resolveHomeDir(args);
 
@@ -550,18 +649,49 @@ export class AgentFlowMcpServer {
         homeDir,
         allowExternalStateDir: args.allowExternalStateDir,
       });
+      const effectiveRunId =
+        typeof args.runId === "string" && args.runId.trim()
+          ? args.runId.trim()
+          : `run_${crypto.randomBytes(6).toString("hex")}`;
+      progress?.setMessage(`flow_run runId=${effectiveRunId} workflow=${args.workflowId}`);
       const res = await engine.run(args.workflowId, {
-        runId: args.runId,
+        runId: effectiveRunId,
         params: args.params || {},
         harness: args.harness || "mcp",
         manualConfirm: args.manualConfirm === true,
         maxCompositeDepth: args.maxCompositeDepth ?? 5,
         abortSignal: signal,
+        onProgress: progress
+          ? (info) => {
+              const msg = info?.message || `flow_run runId=${effectiveRunId} step=${info?.stepId || info?.phase || "running"}`;
+              progress.emit(msg);
+            }
+          : null,
       });
       return {
         ok: res.status === "completed" || res.status === "suspended",
         ...res,
       };
+    }
+
+    if (toolName === "flow_submit") {
+      const runsDir = this._resolveRunsDir(args);
+      const workspaceDir = this._resolveWorkspaceDir(args);
+      const registry = this._createRegistry({ workspaceDir, homeDir });
+      const engine = this._createEngine({
+        registry,
+        runsDir,
+        workspaceDir,
+        homeDir,
+        allowExternalStateDir: args.allowExternalStateDir,
+      });
+      return engine.submit(args.workflowId, {
+        runId: args.runId,
+        params: args.params || {},
+        harness: args.harness || "mcp",
+        manualConfirm: args.manualConfirm === true,
+        maxCompositeDepth: args.maxCompositeDepth ?? 5,
+      });
     }
 
     if (toolName === "flow_resume") {
@@ -576,11 +706,18 @@ export class AgentFlowMcpServer {
         homeDir,
         allowExternalStateDir: args.allowExternalStateDir,
       });
+      progress?.setMessage(`flow_resume runId=${args.runId}`);
       const res = await engine.resume(args.runId, {
         signal: args.signal,
         harness: args.harness || "mcp",
         paramsOverride: args.paramsOverride || null,
         abortSignal: signal,
+        onProgress: progress
+          ? (info) => {
+              const msg = info?.message || `flow_resume runId=${args.runId} step=${info?.stepId || info?.phase || "running"}`;
+              progress.emit(msg);
+            }
+          : null,
       });
       return {
         ok: res.status === "completed" || res.status === "suspended",
@@ -611,6 +748,7 @@ export class AgentFlowMcpServer {
     }
 
     if (toolName === "flow_invoke_tool") {
+      progress?.setMessage(`flow_invoke_tool action=${args.actionId}`);
       const runsDir = this.runsDir;
       if (typeof args.runsDir === "string" && args.runsDir.trim()) {
         if (normKey(path.resolve(args.runsDir)) !== normKey(path.resolve(runsDir))) {
@@ -760,21 +898,30 @@ export class AgentFlowMcpServer {
       const blackboard = new ArtifactBlackboard(runDir);
       const events = loadRunEvents(runDir);
       const replay = replayRunState(events);
+      const inheritedLeasePolicies = Array.isArray(lease.policies) ? lease.policies : [];
+      const actionPolicies = Array.isArray(action.policies) ? action.policies : [];
       const gatewayPolicies = [
+        ...new Set([...inheritedLeasePolicies, ...actionPolicies]),
+      ];
+      // Only action-attached policies and inherited read-only guards attach directly to gatewayStep;
+      // workflow/outer-step provenance & review gates must not prematurely deny the gateway call itself.
+      const gatewayStepAttachedPolicies = [
         ...new Set([
-          ...(Array.isArray(lease.policies) ? lease.policies : []),
-          ...(Array.isArray(action.policies) ? action.policies : []),
+          ...actionPolicies,
+          ...inheritedLeasePolicies.filter(
+            (p) => typeof p === "string" && (p === "read-only-guard" || p.startsWith("read-only-guard:"))
+          ),
         ]),
       ];
       const gatewayStep = {
         id: lease.stepId,
         uses: action.id,
-        policies: gatewayPolicies,
+        policies: gatewayStepAttachedPolicies,
       };
 
-      // Run action-level beforeStep policies if configured
-      if (gatewayStep.policies.length > 0 && typeof engine._runPolicies === "function") {
-        const beforeVerdict = await engine._runPolicies("beforeStep", gatewayStep.policies, {
+      // Run action-level and inherited beforeStep policies if configured
+      if (gatewayPolicies.length > 0 && typeof engine._runPolicies === "function") {
+        const beforeVerdict = await engine._runPolicies("beforeStep", gatewayPolicies, {
           workflow: meta ? { id: meta.workflowId } : { id: "gateway" },
           step: gatewayStep,
           action,
@@ -786,6 +933,8 @@ export class AgentFlowMcpServer {
           blackboard,
           receipts: replay.receipts,
           events,
+          registry,
+          engine,
           signal: undefined,
         });
         if (beforeVerdict && beforeVerdict.allow === false) {
@@ -823,8 +972,21 @@ export class AgentFlowMcpServer {
         lease: null,
       });
 
-      if (gatewayStep.policies.length > 0 && typeof engine._runPolicies === "function") {
-        const afterVerdict = await engine._runPolicies("afterStep", gatewayStep.policies, {
+      const gwReceiptKey = execRes.receipt?.stepId || `gateway.${lease.stepId}.${action.id}`;
+      const afterReceipts = execRes.receipt
+        ? {
+            ...replay.receipts,
+            [gwReceiptKey]: {
+              ...execRes.receipt,
+              viaGateway: true,
+              parentStepId: lease.stepId,
+              leaseId: lease.leaseId,
+            },
+          }
+        : replay.receipts;
+
+      if (gatewayPolicies.length > 0 && typeof engine._runPolicies === "function") {
+        const afterVerdict = await engine._runPolicies("afterStep", gatewayPolicies, {
           workflow: meta ? { id: meta.workflowId } : { id: "gateway" },
           step: gatewayStep,
           action,
@@ -836,8 +998,10 @@ export class AgentFlowMcpServer {
           harness: "gateway",
           workspaceDir,
           blackboard,
-          receipts: replay.receipts,
+          receipts: afterReceipts,
           events,
+          registry,
+          engine,
           signal: undefined,
         });
         if (afterVerdict && afterVerdict.allow === false) {
@@ -893,7 +1057,7 @@ export class AgentFlowMcpServer {
     throw err;
   }
 
-  async handleMessage(msg) {
+  async handleMessage(msg, { notify = null } = {}) {
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
       return {
         jsonrpc: "2.0",
@@ -969,10 +1133,20 @@ export class AgentFlowMcpServer {
 
       const controller = new AbortController();
       this.activeRequests.set(id, controller);
+      const progressToken = params?._meta?.progressToken;
+      const progress = PROGRESS_TRACKED_TOOLS.has(toolName)
+        ? createProgressReporter(progressToken, notify, {
+            intervalMs: this.progressIntervalMs,
+            initialMessage: toolName,
+          })
+        : null;
       let payload;
       let isError = false;
       try {
-        payload = await this.invokeTool(toolName, toolArgs || {}, { signal: controller.signal });
+        payload = await this.invokeTool(toolName, toolArgs || {}, {
+          signal: controller.signal,
+          progress,
+        });
         isError = Boolean(payload && payload.ok === false);
       } catch (toolErr) {
         isError = true;
@@ -982,6 +1156,7 @@ export class AgentFlowMcpServer {
           error: toolErr?.message || String(toolErr),
         };
       } finally {
+        progress?.stop();
         this.activeRequests.delete(id);
       }
 
@@ -1088,7 +1263,7 @@ export function startStdioServer(opts = {}) {
         return;
       }
       try {
-        const resp = await server.handleMessage(msg);
+        const resp = await server.handleMessage(msg, { notify: writeFrame });
         if (resp) writeFrame(resp);
       } catch (err) {
         if (msg?.id !== undefined && msg?.id !== null) {

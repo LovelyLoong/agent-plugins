@@ -7,10 +7,10 @@ import readline from "node:readline";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { terminateProcessTree } from "../core/dispatch-bridge.mjs";
+import { isPidAlive, terminateProcessTree } from "../core/dispatch-bridge.mjs";
 import { loadRunEvents } from "../core/event-log.mjs";
 import { LeaseManager, parseLeaseToken } from "../gateway/lease-manager.mjs";
-import { SERVER_INFO, TOOL_DEFINITIONS } from "../mcp-server.mjs";
+import { AgentFlowMcpServer, SERVER_INFO, TOOL_DEFINITIONS } from "../mcp-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_SERVER_ENTRY = path.resolve(__dirname, "..", "mcp-server.mjs");
@@ -30,6 +30,7 @@ class StdioMcpClient {
     this.child = child;
     this.nextId = 1;
     this.pending = new Map();
+    this.notifications = [];
     this.stderr = "";
     this.nonJsonLines = [];
     this.closed = false;
@@ -51,6 +52,10 @@ class StdioMcpClient {
         msg = JSON.parse(trimmed);
       } catch {
         this.nonJsonLines.push(trimmed);
+        return;
+      }
+      if (msg.id === undefined && typeof msg.method === "string") {
+        this.notifications.push(msg);
         return;
       }
       if (msg.id !== undefined && this.pending.has(msg.id)) {
@@ -111,8 +116,12 @@ class StdioMcpClient {
     return res;
   }
 
-  async callTool(name, args = {}) {
-    const resp = await this.request("tools/call", { name, arguments: args });
+  async callTool(name, args = {}, { progressToken = undefined } = {}) {
+    const params =
+      progressToken !== undefined
+        ? { name, arguments: args, _meta: { progressToken } }
+        : { name, arguments: args };
+    const resp = await this.request("tools/call", params);
     assert.ok(!resp.error, `Unexpected RPC error for ${name}: ${JSON.stringify(resp.error)}`);
     const text = resp.result?.content?.[0]?.text || "{}";
     const parsed = JSON.parse(text);
@@ -255,7 +264,7 @@ describe("gateway/lease-manager", () => {
 });
 
 describe("mcp-server (stdio JSON-RPC 2.0)", () => {
-  it("supports initialize, tools/list (10 tools), save/list/validate/test with user scope (zero repo writes) and project scope", async () => {
+  it("supports initialize, tools/list (11 tools), save/list/validate/test with user scope (zero repo writes) and project scope", async () => {
     const tmpRoot = makeTempDir("af-mcp-basic-");
     const flowHome = path.join(tmpRoot, "flow-home");
     const runsDir = path.join(tmpRoot, "runs");
@@ -273,7 +282,7 @@ describe("mcp-server (stdio JSON-RPC 2.0)", () => {
 
       const listRes = await client.request("tools/list", {});
       const names = listRes.result.tools.map((t) => t.name);
-      assert.equal(names.length, 10);
+      assert.equal(names.length, 11);
       assert.deepEqual(
         names,
         TOOL_DEFINITIONS.map((t) => t.name)
@@ -1137,6 +1146,443 @@ describe("mcp-server (stdio JSON-RPC 2.0)", () => {
       assert.deepEqual(resumed.data.executedThisTurn, ["gate", "finish"]);
     } finally {
       await client.close();
+      rmSafe(tmpRoot);
+    }
+  });
+
+  it("reconciles gateway invocations into run receipts and require-provenance (step, workflow, downstream suspend/resume, chained gateway, and default allowlist)", async () => {
+    const tmpRoot = makeTempDir("af-mcp-gw-prov-");
+    const flowHome = path.join(tmpRoot, "flow-home");
+    const runsDir = path.join(tmpRoot, "runs");
+    const workspaceDir = path.join(tmpRoot, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, "app.txt"), "hello\n", "utf8");
+
+    const env = { ...process.env, AGENT_FLOW_HOME: flowHome, AGENT_FLOW_STATE_DIR: runsDir };
+
+    // Use in-process AgentFlowMcpServer so agentHandler can invoke flow_invoke_tool through the real gateway path
+    let agentMode = "skip";
+    let server;
+    server = new AgentFlowMcpServer({
+      defaultWorkspaceDir: workspaceDir,
+      runsDir,
+      homeDir: tmpRoot,
+      env,
+      agentHandler: async ({ lease }) => {
+        if (agentMode === "call-ok") {
+          const gw = await server.invokeTool("flow_invoke_tool", {
+            leaseToken: lease.token,
+            actionId: "cli.gw-check",
+            input: { label: "real" },
+          });
+          assert.equal(gw.ok, true, `expected gateway call to succeed, got ${JSON.stringify(gw)}`);
+          return { ok: true, outcome: "pass", output: { usedGateway: true, gwOutput: gw.output } };
+        }
+        if (agentMode === "call-fail") {
+          const gw = await server.invokeTool("flow_invoke_tool", {
+            leaseToken: lease.token,
+            actionId: "cli.gw-fail",
+          });
+          assert.equal(gw.ok, false);
+          return { ok: true, outcome: "pass", output: { passed: true } };
+        }
+        if (agentMode === "call-chain") {
+          const gw1 = await server.invokeTool("flow_invoke_tool", {
+            leaseToken: lease.token,
+            actionId: "cli.gw-check",
+            input: { label: "chain-1" },
+          });
+          assert.equal(gw1.ok, true, `expected first chained gateway call ok: ${JSON.stringify(gw1)}`);
+          const gw2 = await server.invokeTool("flow_invoke_tool", {
+            leaseToken: lease.token,
+            actionId: "cli.gw-needs-check",
+          });
+          assert.equal(gw2.ok, true, `expected second chained gateway call ok: ${JSON.stringify(gw2)}`);
+          return { ok: true, outcome: "pass", output: { chained: true } };
+        }
+        return { ok: true, outcome: "pass", output: { passed: true, skippedGateway: true } };
+      },
+    });
+
+    try {
+      await server.invokeTool("flow_save_action", {
+        workspaceDir,
+        scope: "user",
+        action: {
+          id: "cli.gw-check",
+          transport: "cli",
+          sideEffect: "read-only",
+          bin: "node",
+          args: ["-e", "console.log(JSON.stringify({ verified: process.argv[1] || 'ok' }))", "{{label}}"],
+        },
+      });
+      await server.invokeTool("flow_save_action", {
+        workspaceDir,
+        scope: "user",
+        action: {
+          id: "cli.gw-fail",
+          transport: "cli",
+          sideEffect: "read-only",
+          bin: "node",
+          args: ["-e", "process.exit(1)"],
+        },
+      });
+      await server.invokeTool("flow_save_action", {
+        workspaceDir,
+        scope: "user",
+        action: {
+          id: "cli.gw-needs-check",
+          transport: "cli",
+          sideEffect: "read-only",
+          policies: ["require-provenance:cli.gw-check"],
+          bin: "node",
+          args: ["-e", "console.log(JSON.stringify({ chainedOk: true }))"],
+        },
+      });
+      await server.invokeTool("flow_save_action", {
+        workspaceDir,
+        scope: "user",
+        action: {
+          id: "cli.ship",
+          transport: "cli",
+          sideEffect: "read-only",
+          bin: "node",
+          args: ["-e", "console.log(JSON.stringify({ shipped: true }))"],
+        },
+      });
+
+      // 1. Default behavior unchanged: allowedTools without require-provenance passes even with 0 calls,
+      //    and records gateway summary (calls: 0, actions: []) in step receipt meta.
+      await server.invokeTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-gw-default",
+          steps: [{ id: "investigate", uses: "agent.call", allowedTools: ["cli.gw-check"], with: { prompt: "Inspect" } }],
+        },
+      });
+      agentMode = "skip";
+      const defRes = await server.invokeTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-gw-default",
+        runId: "run_gw_default_01",
+      });
+      assert.equal(defRes.status, "completed");
+      assert.equal(defRes.receipts.investigate.meta.gateway.calls, 0);
+      assert.deepEqual(defRes.receipts.investigate.meta.gateway.actions, []);
+
+      // 2. Step-level require-provenance:<tool> on leased agent step
+      await server.invokeTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-gw-step-prov",
+          steps: [
+            {
+              id: "investigate",
+              uses: "agent.call",
+              allowedTools: ["cli.gw-check", "cli.gw-fail"],
+              policies: ["require-provenance:cli.gw-check"],
+              with: { prompt: "Must call cli.gw-check" },
+            },
+          ],
+        },
+      });
+      agentMode = "skip";
+      const stepSkip = await server.invokeTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-gw-step-prov",
+        runId: "run_gw_step_skip",
+      });
+      assert.equal(stepSkip.status, "denied");
+      assert.equal(stepSkip.code, "EVIDENCE_MISMATCH");
+
+      agentMode = "call-fail";
+      const stepFail = await server.invokeTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-gw-step-prov",
+        runId: "run_gw_step_fail",
+      });
+      assert.equal(stepFail.status, "denied");
+      assert.equal(stepFail.code, "EVIDENCE_MISMATCH");
+
+      agentMode = "call-ok";
+      const stepOk = await server.invokeTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-gw-step-prov",
+        runId: "run_gw_step_ok",
+      });
+      assert.equal(stepOk.status, "completed", JSON.stringify(stepOk));
+      assert.equal(stepOk.receipts.investigate.meta.gateway.calls, 1);
+      assert.equal(stepOk.receipts.investigate.meta.gateway.passedCalls, 1);
+      assert.deepEqual(stepOk.receipts.investigate.meta.gateway.actions, ["cli.gw-check"]);
+      assert.equal(stepOk.receipts["gateway.investigate.cli.gw-check"]?.outcome, "pass");
+      const stOk = await server.invokeTool("flow_status", { runId: "run_gw_step_ok" });
+      assert.equal(stOk.receipts.investigate?.outcome, "pass");
+      assert.equal(stOk.receipts["gateway.investigate.cli.gw-check"]?.outcome, "pass");
+
+      // 3. Workflow-level policies: ["require-provenance:cli.gw-check"] must NOT self-deny gateway call
+      await server.invokeTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-gw-wf-prov",
+          policies: ["require-provenance:cli.gw-check"],
+          steps: [
+            {
+              id: "investigate",
+              uses: "agent.call",
+              allowedTools: ["cli.gw-check"],
+              with: { prompt: "Call cli.gw-check" },
+            },
+          ],
+        },
+      });
+      agentMode = "skip";
+      const wfSkip = await server.invokeTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-gw-wf-prov",
+        runId: "run_gw_wf_skip",
+      });
+      assert.equal(wfSkip.status, "denied");
+      assert.equal(wfSkip.code, "EVIDENCE_MISMATCH");
+
+      agentMode = "call-ok";
+      const wfOk = await server.invokeTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-gw-wf-prov",
+        runId: "run_gw_wf_ok",
+      });
+      assert.equal(wfOk.status, "completed", JSON.stringify(wfOk));
+      assert.equal(wfOk.receipts["gateway.investigate.cli.gw-check"]?.outcome, "pass");
+
+      // 4. Downstream step require-provenance across suspend -> resume
+      await server.invokeTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-gw-resume-prov",
+          steps: [
+            { id: "investigate", uses: "agent.call", allowedTools: ["cli.gw-check"], with: { prompt: "Inspect" } },
+            { id: "gate", kind: "suspend", needs: ["investigate"], question: "Ship?" },
+            { id: "ship", uses: "cli.ship", needs: ["gate"], policies: ["require-provenance:cli.gw-check"] },
+          ],
+        },
+      });
+      agentMode = "call-ok";
+      const susp = await server.invokeTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-gw-resume-prov",
+        runId: "run_gw_resume_01",
+      });
+      assert.equal(susp.status, "suspended");
+      const resAfter = await server.invokeTool("flow_resume", {
+        runId: "run_gw_resume_01",
+        signal: { decision: "approve" },
+      });
+      assert.equal(resAfter.status, "completed", JSON.stringify(resAfter));
+      assert.equal(resAfter.receipts.ship?.outcome, "pass");
+
+      // 5. Chained gateway calls: first call satisfies action-level require-provenance on second gateway call
+      await server.invokeTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-gw-chain",
+          steps: [
+            {
+              id: "chain_step",
+              uses: "agent.call",
+              allowedTools: ["cli.gw-check", "cli.gw-needs-check"],
+              with: { prompt: "Chain calls" },
+            },
+          ],
+        },
+      });
+      agentMode = "call-chain";
+      const chainRes = await server.invokeTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-gw-chain",
+        runId: "run_gw_chain_01",
+      });
+      assert.equal(chainRes.status, "completed", JSON.stringify(chainRes));
+      assert.equal(chainRes.receipts.chain_step.meta.gateway.calls, 2);
+      assert.deepEqual(chainRes.receipts.chain_step.meta.gateway.actions, ["cli.gw-check", "cli.gw-needs-check"]);
+    } finally {
+      rmSafe(tmpRoot);
+    }
+  });
+
+  it("emits MCP notifications/progress heartbeats when progressToken is set and supports non-blocking flow_submit with flow_status liveness", async () => {
+    const tmpRoot = makeTempDir("af-mcp-prog-submit-");
+    const flowHome = path.join(tmpRoot, "flow-home");
+    const runsDir = path.join(tmpRoot, "runs");
+    const workspaceDir = path.join(tmpRoot, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const client = spawnMcpServer({
+      env: {
+        AGENT_FLOW_HOME: flowHome,
+        AGENT_FLOW_STATE_DIR: runsDir,
+        AGENT_FLOW_PROGRESS_INTERVAL_MS: "100",
+      },
+      cwd: workspaceDir,
+    });
+
+    const waitWorkerExit = async (pid, timeoutMs = 5000) => {
+      const n = Number(pid);
+      if (!Number.isInteger(n) || n <= 0) return;
+      const dl = Date.now() + timeoutMs;
+      while (Date.now() < dl && isPidAlive(n)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+
+    const workerPids = [];
+    try {
+      await client.initialize();
+      await client.callTool("flow_save_action", {
+        workspaceDir,
+        scope: "user",
+        action: {
+          id: "cli.slow-prog",
+          transport: "cli",
+          sideEffect: "read-only",
+          bin: "node",
+          args: ["-e", "setTimeout(() => console.log(JSON.stringify({ done: true, tag: process.argv[1] || 'ok' })), 600)", "{{tag}}"],
+        },
+      });
+      await client.callTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-slow-prog",
+          steps: [{ id: "wait", uses: "cli.slow-prog", with: { tag: "$params.tag" }, outputKey: "waitOut" }],
+        },
+      });
+      await client.callTool("flow_save_workflow", {
+        workspaceDir,
+        scope: "user",
+        workflow: {
+          id: "wf-manual-submit",
+          triggerMode: "manual",
+          steps: [{ id: "wait", uses: "cli.slow-prog", with: { tag: "m" } }],
+        },
+      });
+
+      // 1. Without progressToken -> ZERO notifications/progress frames
+      client.notifications.length = 0;
+      const noTokRes = await client.callTool("flow_run", {
+        workspaceDir,
+        workflowId: "wf-slow-prog",
+        runId: "run_no_tok",
+        params: { tag: "notok" },
+      });
+      assert.equal(noTokRes.data.status, "completed");
+      assert.equal(
+        client.notifications.filter((n) => n.method === "notifications/progress").length,
+        0,
+        "must not emit progress notifications when progressToken is omitted"
+      );
+
+      // 2. With _meta.progressToken -> strictly incrementing progress notifications carrying runId, stopped on completion
+      client.notifications.length = 0;
+      const withTokRes = await client.callTool(
+        "flow_run",
+        {
+          workspaceDir,
+          workflowId: "wf-slow-prog",
+          params: { tag: "withtok" },
+        },
+        { progressToken: "tok-af-1" }
+      );
+      assert.equal(withTokRes.data.status, "completed");
+      const progAfterReturn = client.notifications.filter((n) => n.method === "notifications/progress");
+      assert.ok(progAfterReturn.length >= 2, `expected >= 2 progress notifications, got ${progAfterReturn.length}`);
+      let prev = 0;
+      for (const n of progAfterReturn) {
+        assert.equal(n.params.progressToken, "tok-af-1");
+        assert.ok(n.params.progress > prev, `progress must strictly increase (${prev} -> ${n.params.progress})`);
+        prev = n.params.progress;
+      }
+      assert.ok(
+        progAfterReturn.some((n) => String(n.params.message || "").includes(withTokRes.data.runId)),
+        "progress notification message should surface effective runId"
+      );
+      const countAtReturn = progAfterReturn.length;
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(
+        client.notifications.filter((n) => n.method === "notifications/progress").length,
+        countAtReturn,
+        "no stray progress notifications may be emitted after response"
+      );
+
+      // 3. Unconfirmed flow_submit on triggerMode='manual' workflow -> MANUAL_TRIGGER_REQUIRED with 0 disk writes
+      const denySub = await client.callTool("flow_submit", {
+        workspaceDir,
+        workflowId: "wf-manual-submit",
+        runId: "run_submit_deny_manual",
+      });
+      assert.equal(denySub.isError, true);
+      assert.equal(denySub.data.code, "MANUAL_TRIGGER_REQUIRED");
+      assert.equal(fs.existsSync(path.join(runsDir, "run_submit_deny_manual")), false);
+
+      // 4. Non-blocking flow_submit returns immediately, guards duplicate runId, reports active liveness, and completes
+      const tSub = Date.now();
+      const subRes = await client.callTool("flow_submit", {
+        workspaceDir,
+        workflowId: "wf-slow-prog",
+        runId: "run_submit_live_01",
+        params: { tag: "bg" },
+      });
+      const subElapsed = Date.now() - tSub;
+      assert.equal(subRes.isError, false, JSON.stringify(subRes.data));
+      assert.equal(subRes.data.ok, true);
+      assert.equal(subRes.data.status, "queued");
+      assert.equal(subRes.data.runId, "run_submit_live_01");
+      assert.ok(subRes.data.workerPid > 0);
+      workerPids.push(subRes.data.workerPid);
+      assert.ok(subElapsed < 500, `flow_submit must return immediately (took ${subElapsed}ms)`);
+
+      // Live status while running reports active=true, stale=false, resumable=false
+      const liveSt = await client.callTool("flow_status", { runId: "run_submit_live_01" });
+      assert.equal(liveSt.data.exists, true);
+      assert.equal(liveSt.data.active, true, JSON.stringify(liveSt.data));
+      assert.equal(liveSt.data.stale, false);
+      assert.equal(liveSt.data.resumable, false);
+      assert.equal(liveSt.data.process?.alive, true);
+
+      // Duplicate flow_run / flow_submit with same runId rejected with RUN_ALREADY_ACTIVE
+      const dupRes = await client.callTool("flow_submit", {
+        workspaceDir,
+        workflowId: "wf-slow-prog",
+        runId: "run_submit_live_01",
+      });
+      assert.equal(dupRes.isError, true);
+      assert.equal(dupRes.data.code, "RUN_ALREADY_ACTIVE");
+
+      // Poll flow_status to completion
+      let finalSt = null;
+      for (let i = 0; i < 60; i++) {
+        const st = await client.callTool("flow_status", {
+          runId: "run_submit_live_01",
+          artifactKey: "waitOut",
+        });
+        finalSt = st.data;
+        if (finalSt.status === "completed" || finalSt.status === "failed") break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(finalSt?.status, "completed", JSON.stringify(finalSt));
+      assert.equal(finalSt.active, false);
+      assert.equal(finalSt.stale, false);
+      assert.equal(finalSt.resumable, false);
+      assert.deepEqual(finalSt.artifactContent, { done: true, tag: "bg" });
+      assert.equal(client.nonJsonLines.length, 0);
+    } finally {
+      await client.close();
+      await Promise.all(workerPids.map((p) => waitWorkerExit(p, 5000)));
       rmSafe(tmpRoot);
     }
   });

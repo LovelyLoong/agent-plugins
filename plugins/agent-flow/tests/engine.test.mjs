@@ -1663,4 +1663,125 @@ describe("CLI E2E (`plugins/agent-flow/cli.mjs`)", () => {
       sb.cleanup();
     }
   });
+
+  it("getRunStatus reports live process state (active/stale/resumable) and supports resuming stale interrupted runs", async () => {
+    const sb = createSandbox("agent-flow-liveness-");
+    try {
+      const counterFile = path.join(sb.root, "step1-hits.txt");
+      const step1Script = path.join(sb.root, "s1.mjs");
+      fs.writeFileSync(
+        step1Script,
+        `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(counterFile)}, "1\\n"); console.log(JSON.stringify({ ok: 1 }));\n`,
+        "utf8"
+      );
+      writeJson(path.join(sb.userDir, "actions", "cli.live-s1.json"), {
+        id: "cli.live-s1",
+        transport: "cli",
+        sideEffect: "read-only",
+        command: process.execPath,
+        args: [step1Script],
+      });
+      writeJson(path.join(sb.userDir, "actions", "cli.live-s2.json"), {
+        id: "cli.live-s2",
+        transport: "cli",
+        sideEffect: "read-only",
+        command: process.execPath,
+        args: ["-e", "setTimeout(() => console.log(JSON.stringify({ ok: 2 })), 250)"],
+      });
+      writeJson(path.join(sb.userDir, "workflows", "wf-liveness.json"), {
+        id: "wf-liveness",
+        steps: [
+          { id: "s1", uses: "cli.live-s1", outputKey: "o1" },
+          { id: "s2", uses: "cli.live-s2", needs: ["s1"], outputKey: "o2" },
+        ],
+      });
+
+      const eng = new FlowEngine({
+        registry: sb.registry,
+        runsDir: sb.runsDir,
+        workspaceDir: sb.wsDir,
+      });
+
+      // 1. Not-found status
+      const missingSt = eng.getRunStatus("run_missing_xyz");
+      assert.equal(missingSt.exists, false);
+      assert.equal(missingSt.active, false);
+      assert.equal(missingSt.stale, false);
+      assert.equal(missingSt.resumable, false);
+      assert.equal(missingSt.process, null);
+
+      // 2. Actively running -> active=true, stale=false, resumable=false
+      const runPromise = eng.run("wf-liveness", { runId: "run_live_active" });
+      await new Promise((r) => setTimeout(r, 80));
+      const activeSt = eng.getRunStatus("run_live_active");
+      assert.equal(activeSt.status, "running");
+      assert.equal(activeSt.active, true);
+      assert.equal(activeSt.stale, false);
+      assert.equal(activeSt.resumable, false);
+      assert.equal(activeSt.process?.alive, true);
+      assert.equal(activeSt.process?.pid, process.pid);
+
+      const doneRes = await runPromise;
+      assert.equal(doneRes.status, "completed");
+
+      const doneSt = eng.getRunStatus("run_live_active");
+      assert.equal(doneSt.status, "completed");
+      assert.equal(doneSt.active, false);
+      assert.equal(doneSt.stale, false);
+      assert.equal(doneSt.resumable, false);
+
+      // 3. Simulated crashed/interrupted run (step 1 completed, run still 'running', dead PID in run.lock)
+      const crashRunDir = path.join(sb.runsDir, "run_live_crashed");
+      fs.mkdirSync(crashRunDir, { recursive: true });
+      const origDir = path.join(sb.runsDir, "run_live_active");
+      // Copy meta.json & blobs, keep only run.started + s1 step.completed events
+      const origMeta = JSON.parse(fs.readFileSync(path.join(origDir, "meta.json"), "utf8"));
+      writeJson(path.join(crashRunDir, "meta.json"), {
+        ...origMeta,
+        runId: "run_live_crashed",
+        status: "running",
+      });
+      const origEvents = fs
+        .readFileSync(path.join(origDir, "events.jsonl"), "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l));
+      const partialEvents = origEvents.filter(
+        (e) => e.type === "run.started" || (e.type === "step.completed" && e.stepId === "s1")
+      );
+      fs.writeFileSync(
+        path.join(crashRunDir, "events.jsonl"),
+        `${partialEvents.map((e) => JSON.stringify(e)).join("\n")}\n`,
+        "utf8"
+      );
+      // Copy blackboard index + blobs for s1 CAS restoration
+      fs.cpSync(path.join(origDir, "artifacts"), path.join(crashRunDir, "artifacts"), { recursive: true });
+      writeJson(path.join(crashRunDir, "run.lock"), {
+        pid: 99999999,
+        nonce: "deadnonce",
+        runId: "run_live_crashed",
+        acquiredAt: new Date().toISOString(),
+      });
+
+      const staleSt = eng.getRunStatus("run_live_crashed");
+      assert.equal(staleSt.status, "running");
+      assert.equal(staleSt.active, false);
+      assert.equal(staleSt.stale, true);
+      assert.equal(staleSt.resumable, true);
+      assert.equal(staleSt.process?.alive, false);
+      assert.equal(staleSt.process?.pid, 99999999);
+      assert.equal(staleSt.process?.lockPresent, true);
+
+      // Resuming stale run skips s1 via CAS and completes s2!
+      const hitsBeforeResume = fs.readFileSync(counterFile, "utf8").trim().split(/\r?\n/).length;
+      const resumed = await eng.resume("run_live_crashed");
+      assert.equal(resumed.status, "completed");
+      assert.ok(resumed.cacheHits.includes("s1"));
+      assert.deepEqual(resumed.executedThisTurn, ["s2"]);
+      const hitsAfterResume = fs.readFileSync(counterFile, "utf8").trim().split(/\r?\n/).length;
+      assert.equal(hitsAfterResume, hitsBeforeResume, "CAS resume must not re-run s1");
+    } finally {
+      sb.cleanup();
+    }
+  });
 });

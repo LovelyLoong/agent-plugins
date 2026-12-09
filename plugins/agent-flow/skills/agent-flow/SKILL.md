@@ -21,7 +21,7 @@ Use **`agent-flow-mcp`** when the user explicitly asks to author, test, run, or 
 
 ---
 
-## 1. MCP Tools (`agent-flow-mcp`, 10 Tools)
+## 1. MCP Tools (`agent-flow-mcp`, 11 Tools)
 
 | MCP Tool | CLI Equivalent | Purpose |
 |---|---|---|
@@ -31,9 +31,10 @@ Use **`agent-flow-mcp`** when the user explicitly asks to author, test, run, or 
 | **`flow_save_workflow`** | `agent-flow save-workflow` | Validate and save a Workflow recipe to `user` (default) or `project` scope |
 | **`flow_validate`** | `agent-flow validate` | Static JSON Schema, DAG cycle/topo-sort, composite recursion, and `inputSchema` check |
 | **`flow_test`** | `agent-flow test --mock` | Zero-token `--mock` sandbox execution in an isolated temp dir (0 external calls, 0 workspace writes) |
-| **`flow_run`** | `agent-flow run` | Execute a durable workflow run (persisting out-of-repo event log, blackboard artifacts, and receipts) |
+| **`flow_run`** | `agent-flow run` | Execute a durable workflow run synchronously (persisting out-of-repo event log, blackboard artifacts, and receipts; emits MCP `notifications/progress` heartbeats) |
+| **`flow_submit`** | `agent-flow submit` | Launch a non-blocking durable workflow run in a detached background worker and return `runId` immediately (poll with `flow_status`, resume with `flow_resume`) |
 | **`flow_resume`** | `agent-flow resume` | Cold-start cross-harness resume using only `runId` + `signal` (100% CAS skip on completed steps) |
-| **`flow_status`** | `agent-flow status` | Inspect run status, receipts, blackboard artifact refs/contents, recent events, and `HandoffCapsule v1` |
+| **`flow_status`** | `agent-flow status` | Inspect run status, live process liveness (`active`/`stale`/`resumable`), receipts, blackboard artifact refs/contents, recent events, and `HandoffCapsule v1` |
 | **`flow_invoke_tool`** | *(Scoped Gateway)* | Execute an allowlisted workflow action using a step-scoped `leaseToken` minted for an `agent` step |
 
 ---
@@ -76,7 +77,7 @@ Whenever the user describes a workflow in natural language, follow this exact 6-
    - Never modify `builtin` scope; override a built-in action or workflow by saving the same `id` in `user` or `project` scope.
 
 6. **Run & hand off across harnesses (`HandoffCapsule v1`)**
-   - Start with `flow_run({ workflowId, params, harness, workspaceDir })` (for workflows with `triggerMode: "manual"`, include `manualConfirm: true` **only** when the user explicitly requested running that workflow).
+   - Start with `flow_run({ workflowId, params, harness, workspaceDir })` for synchronous runs, or `flow_submit({ workflowId, params, harness, workspaceDir })` for long multi-step workflows so you immediately get a `runId` and can poll via `flow_status` (for workflows with `triggerMode: "manual"`, include `manualConfirm: true` **only** when the user explicitly requested running that workflow).
    - When a `suspend` gate pauses execution, present the compact `HandoffCapsule v1` (`<= 2048` bytes: `question`, `options`, `verifiedEvidence`, pass-by-reference `artifacts`, and `nextCommand`) to the user.
    - Resume from **any** harness (Claude Code, Codex CLI, Antigravity, or terminal CLI) using **only `runId` + `signal`**:
      ```json

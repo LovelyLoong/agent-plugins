@@ -100,9 +100,28 @@ export function replayRunState(events = []) {
     const type = String(evt.type || "");
     const stepKey = evt.stepKey || evt.stepId || null;
 
-    if (evt.receipt && (stepKey || evt.receipt.stepId)) {
-      const receiptKey = stepKey || evt.receipt.stepId;
-      receipts[receiptKey] = evt.receipt;
+    if (evt.receipt) {
+      if (type === "gateway.invoke") {
+        const gwKey =
+          evt.receipt.stepId ||
+          `gateway.${evt.stepId || "step"}.${evt.actionId || evt.receipt.actionId || "action"}`;
+        receipts[gwKey] = {
+          ...evt.receipt,
+          viaGateway: true,
+          parentStepId: evt.stepId || null,
+          leaseId: evt.leaseId || null,
+        };
+      } else if (type === "gateway.denied" || type === "policy.denied") {
+        // Never allow a denied invocation's raw receipt to populate passing receipts
+      } else if (type === "step_denied" || type === "step.denied") {
+        if (stepKey || evt.receipt.stepId) {
+          const receiptKey = stepKey || evt.receipt.stepId;
+          receipts[receiptKey] = { ...evt.receipt, outcome: "denied" };
+        }
+      } else if (stepKey || evt.receipt.stepId) {
+        const receiptKey = stepKey || evt.receipt.stepId;
+        receipts[receiptKey] = evt.receipt;
+      }
     }
 
     switch (type) {

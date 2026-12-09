@@ -11,7 +11,7 @@ Author declarative workflow recipes combining heterogeneous LLM agents, local CL
 ```text
 plugins/agent-flow/
 ├── cli.mjs                  # Structured JSON CLI (`agent-flow`)
-├── mcp-server.mjs           # 10-tool stdio JSON-RPC 2.0 MCP server (`agent-flow-mcp`)
+├── mcp-server.mjs           # 11-tool stdio JSON-RPC 2.0 MCP server (`agent-flow-mcp`)
 ├── core/                    # Registry, validator, DAG/loop/suspend engine, blackboard, event log, CAS, HandoffCapsule v1, mock-runner
 ├── transports/              # 6 open-ended protocol-family adapters: cli, mcp, http, agent, module, composite
 ├── gateway/                 # Scoped Capability Gateway (`LeaseManager` for step-scoped `allowedTools` leases)
@@ -80,7 +80,7 @@ After installing and starting a new conversation (or refreshing MCP servers), al
 
 ---
 
-## 10 MCP Tools (`agent-flow-mcp`)
+## 11 MCP Tools (`agent-flow-mcp`)
 
 | MCP Tool | CLI Equivalent | Purpose |
 |---|---|---|
@@ -90,9 +90,10 @@ After installing and starting a new conversation (or refreshing MCP servers), al
 | `flow_save_workflow` | `save-workflow` | Validate and persist a Workflow recipe to `user` (default) or `project` scope |
 | `flow_validate` | `validate` | Static JSON Schema, DAG cycle/topological sort, composite recursion, and `inputSchema` validation |
 | `flow_test` | `test --mock` | Zero-token sandbox execution in an isolated temp directory (0 external calls, 0 workspace writes) |
-| `flow_run` | `run` | Execute a durable workflow run with out-of-repo event log, blackboard artifacts, and receipts |
+| `flow_run` | `run` | Execute a durable workflow run synchronously (emits MCP `notifications/progress` when `_meta.progressToken` is supplied) |
+| `flow_submit` | `submit` | Launch a non-blocking durable workflow run in a detached background worker and return `runId` immediately |
 | `flow_resume` | `resume` | Cold-start cross-harness resume with only `runId` + `signal` (100% CAS skip on completed steps) |
-| `flow_status` | `status` | Inspect run state, step receipts, blackboard artifact refs/contents, recent events, and `HandoffCapsule v1` |
+| `flow_status` | `status` | Inspect run state, live process liveness (`active`/`stale`/`resumable`), step receipts, blackboard artifact refs/contents, recent events, and `HandoffCapsule v1` |
 | `flow_invoke_tool` | *(Scoped Gateway)* | Invoke an allowlisted workflow action using a step-scoped `leaseToken` issued to an `agent` step |
 
 ---
@@ -224,7 +225,7 @@ To let an `agent` step run tightly bounded tools without exposing arbitrary shel
 
 1. Declare `allowedTools: ["config.validate", "unity.compile"]` on the `agent` step.
 2. `FlowEngine` mints an ephemeral step-scoped lease token (`fls.<runId>.<hex>`), persists only its SHA-256 digest, verifies calls with `crypto.timingSafeEqual`, and injects the token and allowlist into the step's `systemPrompt`.
-3. The agent calls `flow_invoke_tool({ leaseToken, actionId, input })`. Every invocation is allowlist-checked, call-budget-enforced, logged to the durable event log (`gateway.invoke`), and wrapped by `read-only-guard` and `compensate` hooks.
+3. The agent calls `flow_invoke_tool({ leaseToken, actionId, input })`. Every invocation is allowlist-checked, call-budget-enforced, logged to the durable event log (`gateway.invoke`), reconciled back into the run's receipts (`gateway.<stepId>.<actionId>`) and step `receipt.meta.gateway` summary (so `require-provenance:<actionId>` recognizes gateway calls while leaving `allowedTools` opt-in by default), and wrapped by `read-only-guard` and `compensate` hooks.
 4. The lease is revoked automatically in `finally` as soon as the step exits.
 
 The dispatched CLI must have `agent-flow-mcp` registered (`scripts/install.mjs` does this) and is granted only `flow_invoke_tool`:

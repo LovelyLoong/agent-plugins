@@ -197,6 +197,7 @@ export async function runCli(argv = [], opts = {}) {
         "validate",
         "test",
         "run",
+        "submit",
         "resume",
         "status",
         "doctor",
@@ -332,6 +333,34 @@ export async function runCli(argv = [], opts = {}) {
       ok: res.status === "completed" || res.status === "suspended",
       ...res,
     };
+  }
+
+  if (command === "submit") {
+    const workflowId =
+      positionals[0] || (typeof flags.workflow === "string" ? flags.workflow : null);
+    if (!workflowId) {
+      throw new Error("Missing workflow ID for `submit`");
+    }
+    const params = parseJsonFlag(flags.params, "params", {});
+    const engine = new FlowEngine({
+      registry,
+      runsDir,
+      workspaceDir,
+      policies: opts.policies || {},
+      policyResolver: opts.policyResolver ?? createDefaultPolicyResolver({ homeDir, env }),
+      leaseManager:
+        opts.leaseManager ?? new LeaseManager({ runsDir, defaultWorkspaceDir: workspaceDir }),
+      agentHandler: opts.agentHandler || null,
+      env,
+      homeDir,
+      allowExternalStateDir,
+    });
+    return engine.submit(workflowId, {
+      runId: typeof flags.run === "string" ? flags.run : undefined,
+      params,
+      harness: typeof flags.harness === "string" ? flags.harness : "cli",
+      manualConfirm: flags.manual === true,
+    });
   }
 
   if (command === "resume") {

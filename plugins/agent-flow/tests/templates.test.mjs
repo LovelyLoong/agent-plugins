@@ -303,7 +303,7 @@ describe("Built-in Templates, MCP Server Registry & SKILL.md Verification", () =
     }
   });
 
-  it("SKILL.md exists with valid frontmatter and documents all 10 MCP tools and 6 transports", () => {
+  it("SKILL.md exists with valid frontmatter and documents all 11 MCP tools and 6 transports", () => {
     assert.equal(fs.existsSync(SKILL_PATH), true, "skills/agent-flow/SKILL.md must exist");
     const content = fs.readFileSync(SKILL_PATH, "utf8");
     assert.match(content, /^---\r?\nname:\s*agent-flow\r?\n/);
@@ -316,6 +316,7 @@ describe("Built-in Templates, MCP Server Registry & SKILL.md Verification", () =
       "flow_validate",
       "flow_test",
       "flow_run",
+      "flow_submit",
       "flow_resume",
       "flow_status",
       "flow_invoke_tool",

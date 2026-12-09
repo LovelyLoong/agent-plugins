@@ -399,6 +399,17 @@ export function createRequireProvenancePolicy(targetId, opts = {}) {
     };
   };
 
+  const isProducerStep = (ctx) => {
+    if (ctx?.action?.id === target || ctx?.step?.id === target) {
+      return true;
+    }
+    return (
+      ctx?.action?.transport === "agent" &&
+      Array.isArray(ctx?.step?.allowedTools) &&
+      ctx.step.allowedTools.includes(target)
+    );
+  };
+
   return {
     id: fullSpec,
 
@@ -407,7 +418,7 @@ export function createRequireProvenancePolicy(targetId, opts = {}) {
       if (!isPolicyAttachedToStep(ctx?.step, fullSpec)) {
         return { allow: true };
       }
-      if (ctx?.action?.id === target || ctx?.step?.id === target) {
+      if (isProducerStep(ctx)) {
         return { allow: true };
       }
       return evaluate(ctx);
@@ -418,7 +429,7 @@ export function createRequireProvenancePolicy(targetId, opts = {}) {
       if (!isPolicyAttachedToStep(ctx?.step, fullSpec)) {
         return { allow: true };
       }
-      if (ctx?.action?.id === target || ctx?.step?.id === target) {
+      if (isProducerStep(ctx)) {
         return evaluate(ctx);
       }
       return { allow: true };

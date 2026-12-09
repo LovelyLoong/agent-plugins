@@ -12,6 +12,7 @@
  *  - Step-scoped lease lifecycle (`mintLease` / `revokeLease`) for `agent` steps with `allowedTools`
  *  - `composite` sub-workflow execution with cycle/depth guard & suspend propagation
  */
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -51,6 +52,7 @@ import { executeTransport } from "../transports/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_ENTRY_PATH = normSlash(path.resolve(__dirname, "..", "cli.mjs"));
+const RUN_WORKER_PATH = path.resolve(__dirname, "run-worker.mjs");
 
 function writeTextAtomic(filePath, text) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -88,7 +90,7 @@ function readLockJsonSafe(lockPath) {
   }
 }
 
-function acquireRunLock(runDir, runId) {
+function acquireRunLock(runDir, runId, { handoffNonce = null } = {}) {
   fs.mkdirSync(runDir, { recursive: true });
   const lockPath = path.join(runDir, "run.lock");
   const ownerNonce = crypto.randomBytes(8).toString("hex");
@@ -103,14 +105,18 @@ function acquireRunLock(runDir, runId) {
     if (fs.existsSync(lockPath)) {
       const existing = readLockJsonSafe(lockPath);
       const holderPid = Number(existing?.pid);
-      if (holderPid && isPidAlive(holderPid)) {
+      const isHandoffSelf =
+        Boolean(handoffNonce) &&
+        holderPid === process.pid &&
+        existing?.nonce === handoffNonce;
+      if (!isHandoffSelf && holderPid && isPidAlive(holderPid)) {
         const busyErr = new Error(
           `[RUN_ALREADY_ACTIVE] Run '${runId}' is already executing (pid=${holderPid}).`
         );
         busyErr.code = "RUN_ALREADY_ACTIVE";
         throw busyErr;
       }
-      // Dead PID or corrupt/empty lock file serialized under withStateLock -> safe reclamation
+      // Dead PID, handoff takeover, or corrupt/empty lock file serialized under withStateLock -> safe reclamation
       try {
         fs.unlinkSync(lockPath);
       } catch {}
@@ -138,7 +144,20 @@ function rebuildReceiptsFromEvents(events = []) {
   const receipts = {};
   for (const e of Array.isArray(events) ? events : []) {
     if (!e?.receipt) continue;
-    if (e.type === "loop.check") {
+    if (e.type === "gateway.denied" || e.type === "policy.denied") {
+      continue;
+    }
+    if (e.type === "gateway.invoke") {
+      const gwKey =
+        e.receipt.stepId ||
+        `gateway.${e.stepId || "step"}.${e.actionId || e.receipt.actionId || "action"}`;
+      receipts[gwKey] = {
+        ...e.receipt,
+        viaGateway: true,
+        parentStepId: e.stepId || null,
+        leaseId: e.leaseId || null,
+      };
+    } else if (e.type === "loop.check") {
       if (e.checkId) receipts[e.checkId] = e.receipt;
       if (e.actionId) receipts[e.actionId] = e.receipt;
       if (e.subStepId) receipts[e.subStepId] = e.receipt;
@@ -577,6 +596,55 @@ export class FlowEngine {
       }
     }
 
+    // Reconcile any gateway invocations recorded on disk for this step's lease (including from child processes)
+    if (lease) {
+      const leaseId = lease.leaseId || lease.id || null;
+      const diskEvents = ctx.runDir && leaseId ? loadRunEvents(ctx.runDir) : [];
+      const invokeEvents = diskEvents.filter((e) => e?.type === "gateway.invoke" && e.leaseId === leaseId);
+      const deniedEvents = diskEvents.filter((e) => e?.type === "gateway.denied" && e.leaseId === leaseId);
+      const stepLabel = ctx.stepId || action.id;
+
+      for (const gwEvt of [...invokeEvents, ...deniedEvents]) {
+        if (typeof ctx.onEvent === "function") {
+          ctx.onEvent(gwEvt);
+        }
+      }
+      if (ctx.receipts && typeof ctx.receipts === "object") {
+        for (const gwEvt of invokeEvents) {
+          if (!gwEvt?.receipt) continue;
+          const gwKey =
+            gwEvt.receipt.stepId ||
+            `gateway.${gwEvt.stepId || stepLabel}.${gwEvt.actionId || gwEvt.receipt.actionId || "action"}`;
+          ctx.receipts[gwKey] = {
+            ...gwEvt.receipt,
+            viaGateway: true,
+            parentStepId: gwEvt.stepId || stepLabel,
+            leaseId,
+          };
+        }
+      }
+
+      receipt.meta = {
+        ...(receipt.meta || {}),
+        gateway: {
+          leaseId,
+          calls: invokeEvents.length,
+          passedCalls: invokeEvents.filter(
+            (e) => e.ok === true && (e.outcome === "pass" || e.receipt?.outcome === "pass")
+          ).length,
+          deniedCalls: deniedEvents.length,
+          actions: [...new Set(invokeEvents.map((e) => e.actionId).filter(Boolean))],
+          invocations: invokeEvents.map((e) => ({
+            actionId: e.actionId,
+            ok: Boolean(e.ok),
+            outcome: e.outcome || e.receipt?.outcome || (e.ok ? "pass" : "fail"),
+            ...(e.violation ? { violation: e.violation } : {}),
+            stepId: e.receipt?.stepId || `gateway.${e.stepId || stepLabel}.${e.actionId}`,
+          })),
+        },
+      };
+    }
+
     const postHashObj = computeSafeWorkspaceHash(workspaceDir);
     const postHash = postHashObj.hash;
     receipt.postWorkspaceHash = postHash;
@@ -731,7 +799,9 @@ export class FlowEngine {
       maxCompositeDepth = 5,
       _depth = 0,
       _internalChildToken = null,
+      _lockHandoffNonce = null,
       abortSignal = null,
+      onProgress = null,
       inheritedPolicies = [],
       inheritedEvents = [],
       parentRunId = null,
@@ -785,7 +855,14 @@ export class FlowEngine {
       return makeManualDeniedResult();
     }
 
-    const runLock = acquireRunLock(runDir, runId);
+    const runLock = acquireRunLock(runDir, runId, { handoffNonce: _lockHandoffNonce });
+
+    const emitProgress = (info) => {
+      if (typeof onProgress !== "function") return;
+      try {
+        onProgress({ runId, workflowId, ...info });
+      } catch {}
+    };
 
     try {
     const existingMeta = readRunMeta(runDir);
@@ -877,6 +954,10 @@ export class FlowEngine {
       workflowId,
       harness,
       resumed: hasIncomingSignal,
+    });
+    emitProgress({
+      phase: hasIncomingSignal ? "resumed" : "started",
+      message: `${hasIncomingSignal ? "resumed" : "started"} workflow=${workflowId} runId=${runId}`,
     });
 
     const parentEventsList = Array.isArray(inheritedEvents) ? inheritedEvents : [];
@@ -1131,6 +1212,11 @@ export class FlowEngine {
       if (abortSignal?.aborted) {
         return makeFailedResult(step.id, { reason: "ABORTED" });
       }
+      emitProgress({
+        phase: "step",
+        stepId: step.id,
+        message: `runId=${runId} step=${step.id}`,
+      });
       if (
         step.when &&
         !evaluateWhenPredicate(step.when, {
@@ -1280,11 +1366,14 @@ export class FlowEngine {
                 ? resolveInputs(step.with, { iter })
                 : { ...effectiveParams, iter };
 
-          const { policies: checkPolicies, stepView: checkStepView } = buildEffectiveStepPolicies(
+          const { policies: checkPolicies, stepView: rawCheckStepView } = buildEffectiveStepPolicies(
             step,
             checkAction,
             step.checkPolicies
           );
+          const checkStepView = Array.isArray(step.checkAllowedTools)
+            ? { ...rawCheckStepView, allowedTools: step.checkAllowedTools }
+            : rawCheckStepView;
 
           const beforeCheck = await this._runPolicies("beforeStep", checkPolicies, {
             workflow: wf,
@@ -1420,11 +1509,15 @@ export class FlowEngine {
             targetFiles,
           };
 
-          const { policies: fixPolicies, stepView: fixStepView } = buildEffectiveStepPolicies(
+          const { policies: fixPolicies, stepView: rawFixStepView } = buildEffectiveStepPolicies(
             step,
             fixAction,
             step.fixPolicies
           );
+          const fixAllowedTools = step.allowedTools || step.fixAllowedTools;
+          const fixStepView = Array.isArray(fixAllowedTools)
+            ? { ...rawFixStepView, allowedTools: fixAllowedTools }
+            : rawFixStepView;
 
           const beforeFix = await this._runPolicies("beforeStep", fixPolicies, {
             workflow: wf,
@@ -1811,7 +1904,204 @@ export class FlowEngine {
     }
   }
 
-  async resume(runId, { signal, harness = "cli", paramsOverride = null, abortSignal = null } = {}) {
+  submit(
+    workflowId,
+    {
+      runId = generateRunId(),
+      params = {},
+      harness = "mcp",
+      manualConfirm = false,
+      maxCompositeDepth = 5,
+    } = {}
+  ) {
+    const wf = this.registry.getWorkflow(workflowId);
+    if (!wf) {
+      const err = new Error(`Unknown workflow: ${workflowId}`);
+      err.code = "UNKNOWN_WORKFLOW";
+      throw err;
+    }
+
+    const validation = validateWorkflow(wf, this.registry, {
+      maxCompositeDepth,
+      knownPolicies: this.policies,
+      policyResolver: this.policyResolver,
+    });
+    if (!validation.valid) {
+      const err = new Error(`VALIDATION_FAILED: ${validation.errors.join("; ")}`);
+      err.code = "VALIDATION_FAILED";
+      err.errors = validation.errors;
+      throw err;
+    }
+
+    const runDir = this._resolveRunDir(runId);
+
+    if (
+      wf.triggerMode === "manual" &&
+      manualConfirm !== true &&
+      !fs.existsSync(path.join(runDir, "meta.json"))
+    ) {
+      return {
+        ok: false,
+        status: "denied",
+        code: "MANUAL_TRIGGER_REQUIRED",
+        reason: `MANUAL_TRIGGER_REQUIRED: Workflow '${workflowId}' has triggerMode="manual" and cannot be triggered automatically. Only invoke it when explicitly requested by the user (pass manualConfirm: true in flow_submit or --manual on the CLI).`,
+        runId,
+        workflowId,
+        receipts: {},
+        artifacts: {},
+        executedThisTurn: [],
+        cacheHits: [],
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const handoffNonce = crypto.randomBytes(8).toString("hex");
+    const reqPath = path.join(runDir, "submit-req.json");
+    const lockPath = path.join(runDir, "run.lock");
+
+    const prepared = withStateLock(runDir, () => {
+      if (fs.existsSync(lockPath)) {
+        const existingLock = readLockJsonSafe(lockPath);
+        const holderPid = Number(existingLock?.pid);
+        if (holderPid && isPidAlive(holderPid)) {
+          const busyErr = new Error(
+            `[RUN_ALREADY_ACTIVE] Run '${runId}' is already executing (pid=${holderPid}).`
+          );
+          busyErr.code = "RUN_ALREADY_ACTIVE";
+          throw busyErr;
+        }
+      }
+
+      const existingMeta = readRunMeta(runDir);
+      if (!existingMeta && wf.triggerMode === "manual" && manualConfirm !== true) {
+        return { deniedManual: true };
+      }
+      if (existingMeta) {
+        if (existingMeta.parentRunId) {
+          const err = new Error(
+            `[CHILD_RUN_DIRECT_RESUME_FORBIDDEN] Run '${runId}' is a composite child of '${existingMeta.parentRunId}'; resume via the parent run.`
+          );
+          err.code = "CHILD_RUN_DIRECT_RESUME_FORBIDDEN";
+          throw err;
+        }
+        if (existingMeta.workflowId && existingMeta.workflowId !== workflowId) {
+          const err = new Error(
+            `[RUN_IDENTITY_MISMATCH] Run '${runId}' belongs to workflow '${existingMeta.workflowId}', cannot run '${workflowId}'.`
+          );
+          err.code = "RUN_IDENTITY_MISMATCH";
+          throw err;
+        }
+        if (
+          existingMeta.workspaceDir &&
+          normKey(path.resolve(existingMeta.workspaceDir)) !== normKey(path.resolve(this.workspaceDir))
+        ) {
+          const err = new Error(
+            `[RUN_IDENTITY_MISMATCH] Run '${runId}' belongs to a different workspaceDir.`
+          );
+          err.code = "RUN_IDENTITY_MISMATCH";
+          throw err;
+        }
+      }
+
+      const effectiveParams =
+        existingMeta && Object.keys(params || {}).length === 0 && existingMeta.params
+          ? existingMeta.params
+          : params || {};
+      const effectiveManualConfirm = Boolean(manualConfirm || existingMeta?.manualConfirm);
+
+      writeJsonAtomic(path.join(runDir, "meta.json"), {
+        schema: "flow-run-meta/v1",
+        runId,
+        workflowId,
+        manualConfirm: effectiveManualConfirm,
+        params: effectiveParams,
+        workspaceDir: normSlash(this.workspaceDir),
+        createdAt: existingMeta?.createdAt || nowIso,
+        submittedAt: nowIso,
+        updatedAt: nowIso,
+        lastHarness: harness,
+        status: "queued",
+        workerPid: null,
+        pausedAtStep: null,
+      });
+
+      writeJsonAtomic(reqPath, {
+        workflowId,
+        runId,
+        runDir,
+        params: effectiveParams,
+        harness,
+        manualConfirm: effectiveManualConfirm,
+        maxCompositeDepth,
+        workspaceDir: this.workspaceDir,
+        runsDir: this.runsDir,
+        homeDir: this.homeDir,
+        allowExternalStateDir: this.allowExternalStateDir,
+        lockHandoffNonce: handoffNonce,
+      });
+
+      return { deniedManual: false };
+    });
+
+    if (prepared.deniedManual) {
+      return {
+        ok: false,
+        status: "denied",
+        code: "MANUAL_TRIGGER_REQUIRED",
+        reason: `MANUAL_TRIGGER_REQUIRED: Workflow '${workflowId}' has triggerMode="manual" and cannot be triggered automatically. Only invoke it when explicitly requested by the user (pass manualConfirm: true in flow_submit or --manual on the CLI).`,
+        runId,
+        workflowId,
+        receipts: {},
+        artifacts: {},
+        executedThisTurn: [],
+        cacheHits: [],
+      };
+    }
+
+    const child = spawn(process.execPath, [RUN_WORKER_PATH, reqPath], {
+      cwd: os.tmpdir(),
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: {
+        ...this.env,
+        AGENT_FLOW_STATE_DIR: this.runsDir,
+      },
+    });
+    child.unref();
+
+    withStateLock(runDir, () => {
+      const curMeta = readRunMeta(runDir);
+      if (curMeta && curMeta.status === "queued") {
+        curMeta.workerPid = child.pid || null;
+        curMeta.updatedAt = new Date().toISOString();
+        writeJsonAtomic(path.join(runDir, "meta.json"), curMeta);
+        if (child.pid && !fs.existsSync(lockPath)) {
+          writeJsonAtomic(lockPath, {
+            pid: child.pid,
+            nonce: handoffNonce,
+            runId,
+            acquiredAt: nowIso,
+            submitted: true,
+          });
+        }
+      }
+    });
+
+    return {
+      ok: true,
+      status: "queued",
+      runId,
+      workflowId,
+      workerPid: child.pid || null,
+      submittedAt: nowIso,
+    };
+  }
+
+  async resume(
+    runId,
+    { signal, harness = "cli", paramsOverride = null, abortSignal = null, onProgress = null } = {}
+  ) {
     const runDir = this._resolveRunDir(runId);
     const meta = readRunMeta(runDir);
     if (!meta || !meta.workflowId) {
@@ -1829,6 +2119,7 @@ export class FlowEngine {
       resumeSignal: signal,
       harness,
       abortSignal,
+      onProgress,
       manualConfirm: Boolean(meta.manualConfirm),
     });
   }
@@ -1843,6 +2134,10 @@ export class FlowEngine {
         workflowId: null,
         status: "not_found",
         pausedAtStep: null,
+        active: false,
+        stale: false,
+        resumable: false,
+        process: null,
         meta: null,
         receipts: {},
         artifacts: {},
@@ -1858,13 +2153,37 @@ export class FlowEngine {
     const capsule = readJsonSafe(path.join(runDir, "handoff-capsule.json"), null);
     const tailEvents = tail > 0 ? events.slice(-tail) : [];
     const receipts = rebuildReceiptsFromEvents(events);
+    const effectiveStatus = replay.status !== "pending" ? replay.status : meta?.status || "unknown";
+
+    const lock = readLockJsonSafe(path.join(runDir, "run.lock"));
+    const lockPid = Number.isInteger(Number(lock?.pid)) && Number(lock.pid) > 0 ? Number(lock.pid) : null;
+    const workerPid =
+      Number.isInteger(Number(meta?.workerPid)) && Number(meta.workerPid) > 0
+        ? Number(meta.workerPid)
+        : null;
+    const ownerPid = lockPid || workerPid || null;
+    const lockAlive = lockPid ? isPidAlive(lockPid) : false;
+    const workerAlive = !lockPid && workerPid ? isPidAlive(workerPid) : false;
+    const isInProgressStatus = effectiveStatus === "running" || effectiveStatus === "queued";
+    const active = isInProgressStatus ? Boolean(lockAlive || workerAlive) : Boolean(lockAlive);
+    const stale = isInProgressStatus && !active;
+    const resumable = effectiveStatus === "suspended" || stale;
 
     const out = {
       exists: true,
       runId,
       workflowId: meta?.workflowId || null,
-      status: replay.status !== "pending" ? replay.status : meta?.status || "unknown",
+      status: effectiveStatus,
       pausedAtStep: replay.pausedAtStep ?? meta?.pausedAtStep ?? null,
+      active,
+      stale,
+      resumable,
+      process: {
+        pid: ownerPid,
+        alive: active,
+        lockPresent: Boolean(lock),
+        acquiredAt: lock?.acquiredAt ?? null,
+      },
       meta,
       receipts,
       artifacts: blackboard.entries,
