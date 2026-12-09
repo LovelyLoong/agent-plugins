@@ -5,8 +5,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
-import { normRel, normSlash } from "../../core/workspace-hash.mjs";
+import { execGitSync, normRel, normSlash } from "../../core/workspace-hash.mjs";
 
 const DEFAULT_IGNORED_SCHEMES = [
   "http:",
@@ -35,9 +34,8 @@ export function checkRelativeMarkdownLinks(
     let content = "";
     if (appendSet.has(rel.toLowerCase())) {
       try {
-        const diffOut = execFileSync("git", ["--no-optional-locks", "-C", repoRoot, "diff", "HEAD", "-U0", "--", rel], {
+        const diffOut = execGitSync(["--no-optional-locks", "-C", repoRoot, "diff", "HEAD", "-U0", "--", rel], {
           encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
         });
         const addedLines = diffOut
           .split(/\r?\n/)

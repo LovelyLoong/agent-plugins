@@ -2,8 +2,7 @@
  * Phase-End DocSync Adapter #1: LLM Wiki ACE Incremental Maintenance.
  * Implements the 4-member DocSyncAdapter contract from CONTRACTS.md Section 5.
  */
-import { execFileSync } from "node:child_process";
-import { listChangedFiles, normRel } from "../../core/workspace-hash.mjs";
+import { execGitSync, listChangedFiles, normRel } from "../../core/workspace-hash.mjs";
 import { checkRelativeMarkdownLinks } from "./md-links.mjs";
 
 function checkAceDeletions(repoRoot, config = {}) {
@@ -17,10 +16,9 @@ function checkAceDeletions(repoRoot, config = {}) {
 
   let numstat = "";
   try {
-    numstat = execFileSync(
-      "git",
+    numstat = execGitSync(
       ["--no-optional-locks", "-C", repoRoot, "-c", "core.quotepath=false", "diff", "HEAD", "--numstat", "--", ...guardedPaths],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+      { encoding: "utf8" }
     ).trim();
   } catch {
     return [];
@@ -38,9 +36,8 @@ function checkAceDeletions(repoRoot, config = {}) {
 
     let headLines = 0;
     try {
-      const orig = execFileSync("git", ["--no-optional-locks", "-C", repoRoot, "show", `HEAD:${rel}`], {
+      const orig = execGitSync(["--no-optional-locks", "-C", repoRoot, "show", `HEAD:${rel}`], {
         encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
       });
       headLines = orig.split(/\r?\n/).length;
     } catch {}

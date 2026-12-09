@@ -18,12 +18,13 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readJsonSafe, withStateLock, writeJsonAtomic } from "../core/fs-lock.mjs";
+import { readJsonSafe, sleepMs, withStateLock, writeJsonAtomic } from "../core/fs-lock.mjs";
 import { matchGlob } from "../core/gate.mjs";
 import { loadGuardWorkflowConfig } from "../core/workflows.mjs";
 import {
   canonicalJson,
   codepointCmp,
+  isTransientGitSpawnFailure,
   normRel,
   normSlash,
   normalizeBytesForHash,
@@ -36,12 +37,32 @@ import { inferModelVendor } from "./drivers/vendor-map.mjs";
 const GUARD_WORKFLOW_ID = "cross-review";
 
 function runGit(cwd, args) {
-  return spawnSync("git", ["--no-optional-locks", "-C", cwd, ...args], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  const backoffs = [25, 75, 150];
+  let lastRes = null;
+  for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+    const res = spawnSync("git", ["--no-optional-locks", "-C", cwd, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    lastRes = res;
+    if (res.status === 0 && !res.error) {
+      return res;
+    }
+    const candidateErr = {
+      status: res.status,
+      code: res.error?.code,
+      stderr: res.stderr,
+      stdout: res.stdout,
+    };
+    if (attempt < backoffs.length && isTransientGitSpawnFailure(candidateErr)) {
+      sleepMs(backoffs[attempt]);
+      continue;
+    }
+    return res;
+  }
+  return lastRes;
 }
 
 function parsePorcelainZ(stdout) {

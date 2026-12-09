@@ -19,7 +19,15 @@ import { cleanupOrphanTempFiles, withStateLock, writeJsonAtomic } from "../core/
 import { recordProviderCooldown, resolveModelRouting, resolveUserConfigDir } from "../core/model-router.mjs";
 import { resolveStoreBaseDir } from "../core/receipt-store.mjs";
 import { checkReady, initTask, listWorkflows, recordDocSync } from "../core/state-machine.mjs";
-import { canonicalizeHashPolicy, codepointCmp, computeRepoKey, hashVirtualWorkspace } from "../core/workspace-hash.mjs";
+import {
+  canonicalizeHashPolicy,
+  codepointCmp,
+  computeRepoKey,
+  formatGitExecError,
+  hashVirtualWorkspace,
+  isTransientGitSpawnFailure,
+  runWithGitRetry,
+} from "../core/workspace-hash.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_WF_ROOT = path.resolve(__dirname, "..");
@@ -327,7 +335,7 @@ test("7. Static P2-1 audit: every read-only git invocation in tools/agent-wf/cor
       false,
       `Unexpected non-execFileSync git invocation in ${rel}`
     );
-    const re = /\bexecFileSync\s*\(\s*["']git["']\s*,\s*\[([\s\S]*?)\]/g;
+    const re = /\b(?:execFileSync\s*\(\s*["']git["']\s*,|execGitSync\s*\()\s*\[([\s\S]*?)\]/g;
     let m;
     while ((m = re.exec(text)) !== null) {
       checkedGitCalls++;
@@ -606,4 +614,81 @@ test("9. Standardized workflow registry: listWorkflows, init --workflow, fail-cl
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("10. Transient git startup failure retry (0xC0000142) and exit-code diagnostics", () => {
+  // 0xC0000142 (STATUS_DLL_INIT_FAILED) as unsigned 3221225794 or signed -1073741502 must be retried
+  const dllInitErr = Object.assign(new Error("Command failed: git worktree list"), {
+    status: 3221225794,
+    stderr: "",
+    stdout: "",
+  });
+  assert.equal(isTransientGitSpawnFailure(dllInitErr, "win32"), true);
+  assert.equal(isTransientGitSpawnFailure({ status: -1073741502, stderr: "" }, "win32"), true);
+  assert.equal(isTransientGitSpawnFailure({ code: "EAGAIN" }, "linux"), true);
+  // Genuine git errors (128, 1, ENOENT) must NOT be treated as transient startup failures
+  assert.equal(isTransientGitSpawnFailure({ status: 128, stderr: "fatal: not a git repository" }, "win32"), false);
+  assert.equal(isTransientGitSpawnFailure({ status: 1, stderr: "" }, "win32"), false);
+  assert.equal(isTransientGitSpawnFailure({ code: "ENOENT" }, "win32"), false);
+
+  // Fails twice with 0xC0000142, succeeds on 3rd attempt
+  let calls = 0;
+  const slept = [];
+  const val = runWithGitRetry(
+    () => {
+      calls++;
+      if (calls < 3) {
+        const e = new Error("Command failed: git");
+        e.status = 3221225794;
+        e.stderr = "";
+        throw e;
+      }
+      return "worktree /tmp/repo\n";
+    },
+    { maxRetries: 3, backoffMs: [10, 20, 30], sleep: (ms) => slept.push(ms), platform: "win32" }
+  );
+  assert.equal(val, "worktree /tmp/repo\n");
+  assert.equal(calls, 3);
+  assert.deepEqual(slept, [10, 20]);
+
+  // Exhausted retries attach attempt count and formatGitExecError reports decimal + 0xC0000142 hex
+  let exhaustedErr = null;
+  let exCalls = 0;
+  try {
+    runWithGitRetry(
+      () => {
+        exCalls++;
+        const e = new Error("Command failed: git");
+        e.status = 3221225794;
+        e.stderr = "";
+        throw e;
+      },
+      { maxRetries: 2, backoffMs: [1, 2], sleep: () => {}, platform: "win32" }
+    );
+  } catch (err) {
+    exhaustedErr = err;
+  }
+  assert.ok(exhaustedErr);
+  assert.equal(exCalls, 3);
+  assert.equal(exhaustedErr.gitAttempts, 3);
+  const formatted = formatGitExecError(exhaustedErr);
+  assert.match(formatted, /3221225794/);
+  assert.match(formatted, /0xC0000142/);
+  assert.match(formatted, /attempts=3/);
+
+  // Non-transient status 128 fails immediately without retrying
+  let nonTransCalls = 0;
+  assert.throws(() => {
+    runWithGitRetry(
+      () => {
+        nonTransCalls++;
+        const e = new Error("Command failed");
+        e.status = 128;
+        e.stderr = "fatal: bad revision";
+        throw e;
+      },
+      { maxRetries: 3, sleep: () => {}, platform: "win32" }
+    );
+  });
+  assert.equal(nonTransCalls, 1);
 });

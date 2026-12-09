@@ -1940,6 +1940,7 @@ export async function runDispatch(
       slug: resolvedSlug,
       actionId: dispatchAction.actionId,
       dispatchBaseDir,
+      knownGitRoots: ctx.roots,
       env,
     });
   } catch (err) {
@@ -2491,6 +2492,7 @@ export async function resumeDispatch(
       slug: resolvedSlug,
       actionId: dispatchAction.actionId,
       dispatchBaseDir,
+      knownGitRoots: ctx.roots,
       env,
     });
   } catch (err) {
@@ -2939,6 +2941,7 @@ export function getDispatchStatus(
       slug: resolvedSlug,
       actionId: dispatchAction.actionId,
       dispatchBaseDir,
+      knownGitRoots: ctx.roots,
       env,
     });
   } catch (err) {
@@ -3026,6 +3029,7 @@ export async function cancelDispatch(
       slug: resolvedSlug,
       actionId: dispatchAction.actionId,
       dispatchBaseDir,
+      knownGitRoots: ctx.roots,
       env,
     });
   } catch (err) {
@@ -3574,6 +3578,7 @@ export async function runStandaloneAsk(
       actionId: askId,
       dispatchBaseDir,
       cwdRoot: workspaceRoot,
+      knownGitRoots: roots,
       env,
     });
   } catch (err) {
@@ -4087,6 +4092,7 @@ export function submitStandaloneAsk(repoRoot = process.cwd(), opts = {}) {
       actionId: jobId,
       dispatchBaseDir: opts.dispatchBaseDir || null,
       cwdRoot: workspaceRoot,
+      knownGitRoots: roots,
       env,
     });
   } catch (err) {
@@ -4147,7 +4153,7 @@ export function submitStandaloneAsk(repoRoot = process.cwd(), opts = {}) {
   });
 
   const child = spawn(process.execPath, [ASK_WORKER_PATH, reqPath], {
-    cwd: workspaceRoot,
+    cwd: os.tmpdir(),
     detached: true,
     stdio: "ignore",
     windowsHide: true,
@@ -4191,14 +4197,25 @@ export function getStandaloneJobStatus(
   const roots = resolveGitRoots(repoRoot);
   const workspaceRoot = roots.isGitRepo ? roots.cwdRoot : path.resolve(repoRoot);
   const mainRepoRoot = roots.isGitRepo ? roots.mainRepoRoot : workspaceRoot;
-  const jobDir = resolveDispatchStoreDir({
-    repoRoot: mainRepoRoot,
-    slug: "standalone",
-    actionId: jobId,
-    dispatchBaseDir,
-    cwdRoot: workspaceRoot,
-    env,
-  });
+  let jobDir;
+  try {
+    jobDir = resolveDispatchStoreDir({
+      repoRoot: mainRepoRoot,
+      slug: "standalone",
+      actionId: jobId,
+      dispatchBaseDir,
+      cwdRoot: workspaceRoot,
+      knownGitRoots: roots,
+      env,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: DISPATCH_EXIT_CODES.ERROR,
+      errorCode: err?.code || "DISPATCH_STORE_INSIDE_REPO",
+      error: err?.message || String(err),
+    };
+  }
   const jobPath = path.join(jobDir, "job.json");
   const eventsPath = path.join(jobDir, "events.ndjson");
 
@@ -4251,14 +4268,25 @@ export async function cancelStandaloneJob(
   const roots = resolveGitRoots(repoRoot);
   const workspaceRoot = roots.isGitRepo ? roots.cwdRoot : path.resolve(repoRoot);
   const mainRepoRoot = roots.isGitRepo ? roots.mainRepoRoot : workspaceRoot;
-  const jobDir = resolveDispatchStoreDir({
-    repoRoot: mainRepoRoot,
-    slug: "standalone",
-    actionId: jobId,
-    dispatchBaseDir,
-    cwdRoot: workspaceRoot,
-    env,
-  });
+  let jobDir;
+  try {
+    jobDir = resolveDispatchStoreDir({
+      repoRoot: mainRepoRoot,
+      slug: "standalone",
+      actionId: jobId,
+      dispatchBaseDir,
+      cwdRoot: workspaceRoot,
+      knownGitRoots: roots,
+      env,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: DISPATCH_EXIT_CODES.ERROR,
+      errorCode: err?.code || "DISPATCH_STORE_INSIDE_REPO",
+      error: err?.message || String(err),
+    };
+  }
   const jobPath = path.join(jobDir, "job.json");
 
   if (!fs.existsSync(jobPath)) {

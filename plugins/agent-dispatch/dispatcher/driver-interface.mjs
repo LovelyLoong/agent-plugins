@@ -6,11 +6,18 @@
  * pure-Node PATH lookup, external dispatch store resolution, process-tree termination,
  * and driver contract validation.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { computeRepoKey, normKey, normSlash, resolveGitRoots } from "../core/workspace-hash.mjs";
+import {
+  computeRepoKey,
+  execGitSync,
+  formatGitExecError,
+  normKey,
+  normSlash,
+  resolveGitRoots,
+} from "../core/workspace-hash.mjs";
 
 export const DISPATCH_EXIT_CODES = Object.freeze({
   OK: 0,
@@ -828,10 +835,9 @@ function listGitWorktreePaths(dir, { knownGitRepo = false } = {}) {
     return [];
   }
   try {
-    const out = execFileSync(
-      "git",
+    const out = execGitSync(
       ["--no-optional-locks", "-C", absDir, "worktree", "list", "--porcelain"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+      { encoding: "utf8" }
     );
     const paths = [];
     for (const rawLine of out.split(/\r?\n/)) {
@@ -843,17 +849,24 @@ function listGitWorktreePaths(dir, { knownGitRepo = false } = {}) {
     }
     return paths;
   } catch (err) {
-    const stderrText = String(err?.stderr || err?.message || "");
+    const stderrText = Buffer.isBuffer(err?.stderr)
+      ? err.stderr.toString("utf8")
+      : String(err?.stderr || err?.message || "");
     const isGenuineNonGitDir =
       Number(err?.status) === 128 &&
       /not a git repository \(or any of the parent directories\): \.git/i.test(stderrText);
     if (!inGitRepo && isGenuineNonGitDir) {
       return [];
     }
+    const diag = formatGitExecError(err);
     const failErr = new Error(
-      `[DISPATCH_STORE_WORKTREE_SCAN_FAILED] Failed to enumerate git worktrees for '${normSlash(absDir)}': ${stderrText.trim() || "git worktree list failed"}`
+      `[DISPATCH_STORE_WORKTREE_SCAN_FAILED] Failed to enumerate git worktrees for '${normSlash(absDir)}': ${diag || "git worktree list failed"}`
     );
     failErr.code = "DISPATCH_STORE_WORKTREE_SCAN_FAILED";
+    failErr.gitExitCode = Number.isInteger(err?.status) ? err.status : null;
+    failErr.gitSignal = err?.signal || null;
+    failErr.gitErrno = err?.code || null;
+    failErr.gitAttempts = Number.isInteger(err?.gitAttempts) ? err.gitAttempts : 1;
     failErr.cause = err;
     throw failErr;
   }
@@ -873,6 +886,7 @@ export function resolveDispatchStoreDir({
   dispatchBaseDir = null,
   cwdRoot = null,
   extraForbiddenRoots = [],
+  knownGitRoots = null,
   env = process.env,
 }) {
   let baseDir;
@@ -927,10 +941,33 @@ export function resolveDispatchStoreDir({
     gitSeeds.push(seed);
   }
 
+  const scannedRepos = new Set();
+  const knownMatchesSeed = (seed) => {
+    if (!knownGitRoots || typeof knownGitRoots !== "object") return false;
+    const seedKey = normKey(seed);
+    if (knownGitRoots.isGitRepo) {
+      return (
+        (knownGitRoots.mainRepoRoot && normKey(knownGitRoots.mainRepoRoot) === seedKey) ||
+        (knownGitRoots.cwdRoot && normKey(knownGitRoots.cwdRoot) === seedKey)
+      );
+    }
+    return (
+      seedKey === normKey(effectiveRoot) ||
+      (knownGitRoots.cwdRoot && normKey(knownGitRoots.cwdRoot) === seedKey)
+    );
+  };
+
   for (const seed of gitSeeds) {
-    const gitRoots = resolveGitRoots(seed);
+    const gitRoots = knownMatchesSeed(seed) ? knownGitRoots : resolveGitRoots(seed);
     if (gitRoots?.cwdRoot) addForbiddenRoot(gitRoots.cwdRoot);
     if (gitRoots?.mainRepoRoot) addForbiddenRoot(gitRoots.mainRepoRoot);
+    const repoScanKey = gitRoots?.isGitRepo
+      ? normKey(gitRoots.commonGitDir || gitRoots.mainRepoRoot || seed)
+      : null;
+    if (repoScanKey && scannedRepos.has(repoScanKey)) {
+      continue;
+    }
+    if (repoScanKey) scannedRepos.add(repoScanKey);
     for (const wtPath of listGitWorktreePaths(seed, { knownGitRepo: Boolean(gitRoots?.isGitRepo) })) {
       addForbiddenRoot(wtPath);
     }

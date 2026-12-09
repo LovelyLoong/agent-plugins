@@ -46,6 +46,74 @@ export const SERVER_INFO = Object.freeze({
   version: "1.0.0",
 });
 
+const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
+const PROGRESS_TRACKED_TOOLS = new Set(["dispatch_call", "dispatch_workflow_run"]);
+
+function resolveProgressIntervalMs(override, env = process.env) {
+  const raw = override ?? env?.AGENT_DISPATCH_PROGRESS_INTERVAL_MS;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) {
+    return Math.max(50, Math.floor(n));
+  }
+  return DEFAULT_PROGRESS_INTERVAL_MS;
+}
+
+function createProgressReporter(progressToken, notify, { intervalMs = DEFAULT_PROGRESS_INTERVAL_MS, initialMessage = "working" } = {}) {
+  const validToken = typeof progressToken === "string" || typeof progressToken === "number";
+  if (!validToken || typeof notify !== "function") {
+    return {
+      active: false,
+      emit() {},
+      setMessage() {},
+      stop() {},
+    };
+  }
+  let seq = 0;
+  let stopped = false;
+  let currentMessage = String(initialMessage || "working");
+  const startedAt = Date.now();
+
+  const emit = (message) => {
+    if (stopped) return;
+    if (typeof message === "string" && message.trim()) {
+      currentMessage = message.trim();
+    }
+    seq += 1;
+    const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+    try {
+      notify({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: {
+          progressToken,
+          progress: seq,
+          message: `${currentMessage} (${elapsedSec}s)`,
+        },
+      });
+    } catch {}
+  };
+
+  const setMessage = (message) => {
+    if (typeof message === "string" && message.trim()) {
+      currentMessage = message.trim();
+    }
+  };
+
+  const timer = setInterval(() => emit(), Math.max(50, Math.floor(intervalMs)));
+  timer.unref?.();
+
+  return {
+    active: true,
+    emit,
+    setMessage,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
+}
+
 const COMMON_CALL_PROPS = {
   repo: { type: "string", description: "Optional repository/workspace directory (defaults to process cwd)." },
   prompt: { type: "string", description: "Prompt / task instructions for the target model." },
@@ -250,6 +318,7 @@ export class AgentDispatchMcpServer {
     allowTestDrivers = false,
     providerDriverMap = {},
     env = process.env,
+    progressIntervalMs = null,
   } = {}) {
     this.defaultRepo = defaultRepo;
     this.dispatchBaseDir = dispatchBaseDir;
@@ -257,6 +326,7 @@ export class AgentDispatchMcpServer {
     this.allowTestDrivers = allowTestDrivers === true;
     this.providerDriverMap = providerDriverMap;
     this.env = env;
+    this.progressIntervalMs = resolveProgressIntervalMs(progressIntervalMs, this.env);
     this.ownedJobs = new Map(); // jobId -> { repo }
   }
 
@@ -286,7 +356,7 @@ export class AgentDispatchMcpServer {
     };
   }
 
-  async invokeTool(name, rawArgs = {}) {
+  async invokeTool(name, rawArgs = {}, { progress = null } = {}) {
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
     const repo = args.repo || this.defaultRepo;
 
@@ -342,7 +412,15 @@ export class AgentDispatchMcpServer {
     }
 
     if (name === "dispatch_call") {
-      return runStandaloneAsk(repo, this._buildCallOpts(args));
+      const opts = this._buildCallOpts(args);
+      if (progress?.active) {
+        opts.onEvent = (evt) => {
+          const label = evt?.phase || evt?.kind || "running";
+          const drv = evt?.driverId ? ` driver=${evt.driverId}` : "";
+          progress.setMessage(`dispatch_call${drv} phase=${label}`);
+        };
+      }
+      return runStandaloneAsk(repo, opts);
     }
 
     if (name === "dispatch_submit") {
@@ -387,6 +465,14 @@ export class AgentDispatchMcpServer {
         wallTimeoutMs: args.wallTimeoutMs ?? 600_000,
         maxSelfHeals: args.maxSelfHeals ?? 1,
         env: this.env,
+        ...(progress?.active
+          ? {
+              onEvent: (evt) => {
+                const label = evt?.phase || evt?.kind || "running";
+                progress.setMessage(`dispatch_workflow_run phase=${label}`);
+              },
+            }
+          : {}),
       };
       if (typeof args.answer === "string" && args.answer.trim().length > 0) {
         return resumeDispatch(repo, { ...common, answer: args.answer });
@@ -399,7 +485,7 @@ export class AgentDispatchMcpServer {
     throw err;
   }
 
-  async handleJsonRpc(msg) {
+  async handleJsonRpc(msg, { notify = null } = {}) {
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
       return {
         jsonrpc: "2.0",
@@ -447,8 +533,15 @@ export class AgentDispatchMcpServer {
       if (isNotification) return null;
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
+      const progressToken = params?._meta?.progressToken;
+      const progress = PROGRESS_TRACKED_TOOLS.has(toolName)
+        ? createProgressReporter(progressToken, notify, {
+            intervalMs: this.progressIntervalMs,
+            initialMessage: toolName,
+          })
+        : null;
       try {
-        const data = await this.invokeTool(toolName, toolArgs);
+        const data = await this.invokeTool(toolName, toolArgs, { progress });
         const isErr = data && data.ok === false;
         return isNotification
           ? null
@@ -474,6 +567,8 @@ export class AgentDispatchMcpServer {
                 isError: true,
               },
             };
+      } finally {
+        progress?.stop();
       }
     }
 
@@ -538,7 +633,7 @@ export function startStdioServer(opts = {}) {
       return;
     }
     const p = server
-      .handleJsonRpc(msg)
+      .handleJsonRpc(msg, { notify: writeFrame })
       .then((res) => writeFrame(res))
       .catch((err) => {
         if (msg?.id !== undefined) {

@@ -59,6 +59,7 @@ import {
   formatErrorPayload,
   resolveDispatchStoreDir,
   resolveFinalAnswerText,
+  terminateProcessTree,
   unwrapWindowsNpmCmd,
 } from "../dispatcher/driver-interface.mjs";
 import { AGY_READ_ONLY_NOTICE } from "../dispatcher/drivers/agy-cli.mjs";
@@ -83,6 +84,61 @@ function git(cwd, args) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForPidExit(pid, timeoutMs = 5000) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && isPidAlive(num)) {
+    await sleep(25);
+  }
+}
+
+async function stopChildProcess(child, timeoutMs = 4000) {
+  if (!child) return;
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.stdin?.end();
+    } catch {}
+    await new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        resolve();
+      };
+      const t = setTimeout(done, timeoutMs);
+      child.once("close", done);
+      child.once("exit", done);
+    });
+  }
+  if (child.pid && isPidAlive(child.pid)) {
+    await terminateProcessTree(child.pid);
+    await waitForPidExit(child.pid, 3000);
+  }
+}
+
+async function rmDirWithRetry(dirPath, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = err?.code || "";
+      const retryable = code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY";
+      if (!retryable || Date.now() >= deadline) {
+        throw err;
+      }
+      await sleep(100);
+    }
+  }
 }
 
 function makeIsolatedEnv(userCfgDir, dispatchBaseDir) {
@@ -3337,6 +3393,9 @@ test("16. agent-dispatch-mcp Stdio JSON-RPC 2.0 server: tools/list (7 tools), di
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
 
+  const trackedWorkerPids = [];
+  const trackedJobDirs = [];
+
   try {
     const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1.0" } });
     assert.equal(init.result.serverInfo.name, "agent-dispatch-mcp");
@@ -3396,6 +3455,8 @@ test("16. agent-dispatch-mcp Stdio JSON-RPC 2.0 server: tools/list (7 tools), di
     });
     assert.equal(subRes.result.isError, false, JSON.stringify(subRes));
     const jobId = subRes.result.structuredContent.jobId;
+    if (subRes.result.structuredContent.workerPid) trackedWorkerPids.push(subRes.result.structuredContent.workerPid);
+    if (subRes.result.structuredContent.jobDir) trackedJobDirs.push(subRes.result.structuredContent.jobDir);
     assert.ok(jobId);
 
     // Ping responds immediately while worker executes
@@ -3424,24 +3485,26 @@ test("16. agent-dispatch-mcp Stdio JSON-RPC 2.0 server: tools/list (7 tools), di
       },
     });
     const slowJobId = slowSub.result.structuredContent.jobId;
+    if (slowSub.result.structuredContent.workerPid) trackedWorkerPids.push(slowSub.result.structuredContent.workerPid);
+    if (slowSub.result.structuredContent.jobDir) trackedJobDirs.push(slowSub.result.structuredContent.jobDir);
     const cancelRes = await rpc("tools/call", { name: "dispatch_cancel", arguments: { repo, jobId: slowJobId } });
     assert.equal(cancelRes.result.isError, false);
     assert.equal(cancelRes.result.structuredContent.status, "cancelled");
   } finally {
-    child.stdin.end();
-    await new Promise((r) => {
-      const t = setTimeout(r, 3000);
-      child.once("exit", () => {
-        clearTimeout(t);
-        r();
-      });
-    });
-    if (!child.killed) {
-      try {
-        child.kill();
-      } catch {}
+    await stopChildProcess(child);
+    const allPids = new Set(trackedWorkerPids);
+    for (const jd of trackedJobDirs) {
+      const jobObj = readJsonSafe(path.join(jd, "job.json"), null);
+      if (jobObj?.workerPid) allPids.add(jobObj.workerPid);
+      if (jobObj?.childPid) allPids.add(jobObj.childPid);
     }
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    for (const pid of allPids) {
+      if (isPidAlive(pid)) {
+        await terminateProcessTree(pid);
+      }
+    }
+    await Promise.all([...allPids].map((p) => waitForPidExit(p, 5000)));
+    await rmDirWithRetry(tmp);
   }
 });
 
@@ -3671,6 +3734,7 @@ test("18. Long-running standalone calls: heartbeat liveness, shared-write no-fal
   const env = { ...process.env, AGENT_WF_HOME: path.join(tmp, "home") };
   const pass = { provider: "mock-b", model: "m-ok", options: { mockScenario: "pass" } };
   const textAnswer = (model, mockConfig) => ({ provider: "mock-a", model, options: { mockScenario: "text_answer", mockConfig } });
+  let subWorkerPid = null;
   try {
     const repo = setupDispatchRepo(path.join(tmp, "repo"), {
       routingRoles: {
@@ -3792,6 +3856,7 @@ test("18. Long-running standalone calls: heartbeat liveness, shared-write no-fal
       env,
       reviewReceipt: false,
     });
+    subWorkerPid = sub.workerPid;
     assert.equal(sub.ok, true, JSON.stringify(sub));
     const req = readJsonSafe(path.join(sub.jobDir, "req.json"));
     assert.equal(req.opts.idleTimeoutMs, 1_200_000);
@@ -3805,7 +3870,8 @@ test("18. Long-running standalone calls: heartbeat liveness, shared-write no-fal
     }
     assert.equal(job?.status, "completed", JSON.stringify(job));
   } finally {
-    for (const d of [tmp, dirA, dirB]) fs.rmSync(d, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    await waitForPidExit(subWorkerPid, 5000);
+    for (const d of [tmp, dirA, dirB]) await rmDirWithRetry(d);
   }
 });
 
@@ -3827,12 +3893,16 @@ test("19. Async jobs outlive the MCP server (stdin EOF and plain process kill); 
   });
   const mcpScript = path.join(AGENT_WF_ROOT, "dispatcher", "mcp-server.mjs");
 
+  const trackedServers = [];
+  const trackedWorkerPids = [];
+
   const startServer = (env) => {
     const child = spawn(process.execPath, [mcpScript, "--allow-mock", "--dispatch-dir", dispatchDir], {
       cwd: repo,
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    trackedServers.push(child);
     const pending = new Map();
     let buf = "";
     let nextId = 1;
@@ -3871,6 +3941,9 @@ test("19. Async jobs outlive the MCP server (stdin EOF and plain process kill); 
       arguments: { repo, role: "slow", prompt: "Slow task.", reviewReceipt: false },
     });
     assert.equal(res.result.isError, false, JSON.stringify(res));
+    if (res.result.structuredContent.workerPid) {
+      trackedWorkerPids.push(res.result.structuredContent.workerPid);
+    }
     return res.result.structuredContent.jobId;
   };
 
@@ -3906,6 +3979,103 @@ test("19. Async jobs outlive the MCP server (stdin EOF and plain process kill); 
     await s3.exited;
     assert.equal((await waitTerminal(job3))?.status, "cancelled");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    for (const srv of trackedServers) {
+      await stopChildProcess(srv);
+    }
+    await Promise.all(trackedWorkerPids.map((p) => waitForPidExit(p, 5000)));
+    await rmDirWithRetry(tmp);
+  }
+});
+
+test("20. agent-dispatch-mcp emits standard MCP notifications/progress heartbeats only when _meta.progressToken is supplied", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awf-prog-"));
+  const dispatchDir = path.join(tmp, "dispatches");
+  const env = {
+    ...process.env,
+    AGENT_WF_HOME: path.join(tmp, "home"),
+    AGENT_DISPATCH_PROGRESS_INTERVAL_MS: "100",
+  };
+  const repo = setupDispatchRepo(path.join(tmp, "repo"), {
+    routingRoles: {
+      slow: {
+        primary: {
+          provider: "mock-a",
+          model: "m-slow",
+          options: { mockScenario: "slow_cancel", mockConfig: { durationMs: 550, tickMs: 100 } },
+        },
+      },
+    },
+  });
+  const mcpScript = path.join(AGENT_WF_ROOT, "dispatcher", "mcp-server.mjs");
+  const child = spawn(process.execPath, [mcpScript, "--allow-mock", "--dispatch-dir", dispatchDir], {
+    cwd: repo,
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const pending = new Map();
+  const notifications = [];
+  let buf = "";
+  let nextId = 1;
+  child.stdout.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id === undefined && typeof msg.method === "string") {
+        notifications.push(msg);
+      } else if (msg.id !== undefined && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => reject(new Error(`MCP RPC timeout for ${method}`)), 20000);
+      pending.set(id, (m) => {
+        clearTimeout(timer);
+        resolve(m);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+
+  try {
+    await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1.0" } });
+
+    // 1. Without progressToken -> 0 progress notifications
+    notifications.length = 0;
+    const noTok = await rpc("tools/call", {
+      name: "dispatch_call",
+      arguments: { repo, role: "slow", prompt: "Work without token.", reviewReceipt: false },
+    });
+    assert.equal(noTok.result.isError, false, JSON.stringify(noTok));
+    assert.equal(notifications.filter((n) => n.method === "notifications/progress").length, 0);
+
+    // 2. With _meta.progressToken -> strictly incrementing progress notifications stopped on completion
+    notifications.length = 0;
+    const withTok = await rpc("tools/call", {
+      name: "dispatch_call",
+      arguments: { repo, role: "slow", prompt: "Work with token.", reviewReceipt: false },
+      _meta: { progressToken: "tok-ad-1" },
+    });
+    assert.equal(withTok.result.isError, false, JSON.stringify(withTok));
+    const progs = notifications.filter((n) => n.method === "notifications/progress");
+    assert.ok(progs.length >= 2, `expected >= 2 progress notifications, got ${progs.length}`);
+    let prev = 0;
+    for (const n of progs) {
+      assert.equal(n.params.progressToken, "tok-ad-1");
+      assert.ok(n.params.progress > prev);
+      prev = n.params.progress;
+    }
+    const countAtReturn = progs.length;
+    await sleep(250);
+    assert.equal(notifications.filter((n) => n.method === "notifications/progress").length, countAtReturn);
+  } finally {
+    await stopChildProcess(child);
+    await rmDirWithRetry(tmp);
   }
 });

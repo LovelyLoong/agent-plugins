@@ -12,8 +12,110 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { sleepMs } from "./fs-lock.mjs";
 
 export const HASH_SPEC_VERSION = "ws-hash/v1";
+
+const TRANSIENT_GIT_ERRNO_CODES = new Set(["EAGAIN", "EMFILE", "ENFILE", "EBUSY"]);
+const WIN32_DLL_INIT_FAILED_U32 = 0xc0000142;
+
+export function isTransientGitSpawnFailure(err, platform = process.platform) {
+  if (!err || typeof err !== "object") return false;
+  if (typeof err.code === "string" && TRANSIENT_GIT_ERRNO_CODES.has(err.code)) {
+    return true;
+  }
+  const status = err.status;
+  if (Number.isInteger(status) && status !== 0) {
+    const u32 = status >>> 0;
+    if (u32 === WIN32_DLL_INIT_FAILED_U32) {
+      return true;
+    }
+    if (platform === "win32" && u32 >= 0xc0000000) {
+      const stderrText = Buffer.isBuffer(err.stderr)
+        ? err.stderr.toString("utf8").trim()
+        : String(err.stderr || "").trim();
+      const stdoutText = Buffer.isBuffer(err.stdout)
+        ? err.stdout.toString("utf8").trim()
+        : String(err.stdout || "").trim();
+      if (!stderrText && !stdoutText) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function formatGitExecError(err) {
+  if (!err || typeof err !== "object") {
+    return String(err || "git command failed");
+  }
+  const stderrText = Buffer.isBuffer(err.stderr)
+    ? err.stderr.toString("utf8").trim()
+    : String(err.stderr || "").trim();
+  const meta = [];
+  if (Number.isInteger(err.status)) {
+    const u32 = err.status >>> 0;
+    const statusStr =
+      err.status < 0 || err.status > 255
+        ? `${err.status} (0x${u32.toString(16).toUpperCase().padStart(8, "0")})`
+        : String(err.status);
+    meta.push(`exitCode=${statusStr}`);
+  }
+  if (err.signal) {
+    meta.push(`signal=${err.signal}`);
+  }
+  if (err.code) {
+    meta.push(`code=${err.code}`);
+  }
+  if (Number.isInteger(err.gitAttempts) && err.gitAttempts > 1) {
+    meta.push(`attempts=${err.gitAttempts}`);
+  }
+  const suffix = meta.length > 0 ? ` (${meta.join(", ")})` : "";
+  if (stderrText) {
+    return `${stderrText}${suffix}`;
+  }
+  if (meta.length > 0) {
+    return `git failed${suffix}`;
+  }
+  return String(err.message || "git command failed").trim();
+}
+
+export function runWithGitRetry(
+  fn,
+  { maxRetries = 3, backoffMs = [25, 75, 150], sleep = sleepMs, platform = process.platform } = {}
+) {
+  const limit = Math.max(0, Math.floor(Number(maxRetries) || 0));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fn(attempt);
+    } catch (err) {
+      if (attempt < limit && isTransientGitSpawnFailure(err, platform)) {
+        const delay = Array.isArray(backoffMs)
+          ? (backoffMs[attempt] ?? backoffMs[backoffMs.length - 1] ?? 150)
+          : 50;
+        if (delay > 0 && typeof sleep === "function") {
+          sleep(delay);
+        }
+        continue;
+      }
+      if (err && typeof err === "object") {
+        try {
+          err.gitAttempts = attempt + 1;
+        } catch {}
+      }
+      throw err;
+    }
+  }
+}
+
+export function execGitSync(args, options = {}, retryOpts = {}) {
+  const effectiveOpts = {
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    ...options,
+  };
+  return runWithGitRetry(() => execFileSync("git", args, effectiveOpts), retryOpts);
+}
 
 export function codepointCmp(a, b) {
   const sa = String(a);
@@ -158,18 +260,15 @@ export function hashVirtualWorkspace(headCommit, entries, policy = {}) {
 
 export function resolveGitRoots(startDir = process.cwd()) {
   try {
-    const topRaw = execFileSync("git", ["--no-optional-locks", "-C", startDir, "rev-parse", "--show-toplevel"], {
+    const topRaw = execGitSync(["--no-optional-locks", "-C", startDir, "rev-parse", "--show-toplevel"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    const commonRaw = execFileSync(
-      "git",
+    const commonRaw = execGitSync(
       ["--no-optional-locks", "-C", startDir, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+      { encoding: "utf8" }
     ).trim();
-    const headCommit = execFileSync("git", ["--no-optional-locks", "-C", topRaw, "rev-parse", "HEAD"], {
+    const headCommit = execGitSync(["--no-optional-locks", "-C", topRaw, "rev-parse", "HEAD"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
     const cwdRoot = normSlash(topRaw);
     const commonGitDir = normSlash(commonRaw);
@@ -205,11 +304,17 @@ export function computeRepoKey(mainRepoRoot) {
 
 export function listChangedFiles(repoRoot, { ignorePaths = [] } = {}) {
   const { canonical } = canonicalizeHashPolicy({ ignorePaths });
-  const buf = execFileSync(
-    "git",
-    ["--no-optional-locks", "-C", repoRoot, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"],
-    { stdio: ["ignore", "pipe", "pipe"] }
-  );
+  const buf = execGitSync([
+    "--no-optional-locks",
+    "-C",
+    repoRoot,
+    "-c",
+    "core.quotepath=false",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "-uall",
+  ]);
   const rawEntries = buf.toString("utf8").split("\0").filter(Boolean);
   const files = [];
   for (let i = 0; i < rawEntries.length; i++) {
@@ -229,15 +334,20 @@ export function listChangedFiles(repoRoot, { ignorePaths = [] } = {}) {
 
 export function computeWorkspaceHash(repoRoot, policy = {}) {
   const { canonical, digest: hashPolicyDigest } = canonicalizeHashPolicy(policy);
-  const headCommit = execFileSync("git", ["--no-optional-locks", "-C", repoRoot, "rev-parse", "HEAD"], {
+  const headCommit = execGitSync(["--no-optional-locks", "-C", repoRoot, "rev-parse", "HEAD"], {
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
   }).trim();
-  const buf = execFileSync(
-    "git",
-    ["--no-optional-locks", "-C", repoRoot, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"],
-    { stdio: ["ignore", "pipe", "pipe"] }
-  );
+  const buf = execGitSync([
+    "--no-optional-locks",
+    "-C",
+    repoRoot,
+    "-c",
+    "core.quotepath=false",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "-uall",
+  ]);
   const rawEntries = buf.toString("utf8").split("\0").filter(Boolean);
   const crlfSet = new Set(canonical.crlfTolerantPaths);
   const dedup = new Map();
@@ -260,10 +370,9 @@ export function computeWorkspaceHash(repoRoot, policy = {}) {
 
     if (crlfSet.has(rel) && xy !== "??") {
       try {
-        const diffOut = execFileSync(
-          "git",
+        const diffOut = execGitSync(
           ["--no-optional-locks", "-C", repoRoot, "diff", "HEAD", "--ignore-cr-at-eol", "--", rel],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+          { encoding: "utf8" }
         );
         if (diffOut.trim().length === 0) continue;
       } catch {
