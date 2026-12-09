@@ -40,6 +40,7 @@ const PLUGIN_CATALOG = Object.freeze({
     hookRunnerRel: "plugins/agent-dispatch/dispatcher/hook-runner.mjs",
     skillName: "cross-model-dispatch",
     skillSrcRel: "plugins/agent-dispatch/skills/cross-model-dispatch",
+    codexToolTimeoutSec: 1800,
   },
   "unity-pool": {
     id: "unity-pool",
@@ -48,6 +49,7 @@ const PLUGIN_CATALOG = Object.freeze({
     hookRunnerRel: null,
     skillName: "unity-pool",
     skillSrcRel: "plugins/unity-pool/skills/unity-pool",
+    codexToolTimeoutSec: 1800,
   },
   "agent-flow": {
     id: "agent-flow",
@@ -57,6 +59,7 @@ const PLUGIN_CATALOG = Object.freeze({
     skillName: "agent-flow",
     skillSrcRel: "plugins/agent-flow/skills/agent-flow",
     codexEnvVars: ["AGENT_FLOW_HOME", "AGENT_FLOW_STATE_DIR"],
+    codexToolTimeoutSec: 1800,
   },
 });
 
@@ -254,7 +257,7 @@ function stripCodexTomlMcpSection(tomlText, serverName) {
   return { out, removed };
 }
 
-function upsertCodexTomlMcp(tomlText, serverName, command, args, { envVars = [] } = {}) {
+function upsertCodexTomlMcp(tomlText, serverName, command, args, { envVars = [], toolTimeoutSec = null } = {}) {
   const { out } = stripCodexTomlMcpSection(tomlText, serverName);
   while (out.length > 0 && out[out.length - 1].trim() === "") out.pop();
   const formattedArgs = args.map((a) => `"${escapeTomlString(a)}"`).join(", ");
@@ -262,6 +265,9 @@ function upsertCodexTomlMcp(tomlText, serverName, command, args, { envVars = [] 
   out.push(`[mcp_servers.${serverName}]`);
   out.push(`command = "${escapeTomlString(command)}"`);
   out.push(`args = [${formattedArgs}]`);
+  if (Number.isFinite(Number(toolTimeoutSec)) && Number(toolTimeoutSec) > 0) {
+    out.push(`tool_timeout_sec = ${Math.floor(Number(toolTimeoutSec))}`);
+  }
   if (Array.isArray(envVars) && envVars.length > 0) {
     const formattedEnvVars = envVars.map((v) => `"${escapeTomlString(v)}"`).join(", ");
     out.push(`env_vars = [${formattedEnvVars}]`);
@@ -614,7 +620,10 @@ export function runInstaller(opts = {}) {
       const codexTomlPath = path.join(homeDir, ".codex", "config.toml");
       const cur = fs.existsSync(codexTomlPath) ? fs.readFileSync(codexTomlPath, "utf8") : "";
       const envVars = Array.isArray(p.codexEnvVars) ? p.codexEnvVars : [];
-      const next = upsertCodexTomlMcp(cur, p.mcpName, "node", [mcpAbs], { envVars });
+      const next = upsertCodexTomlMcp(cur, p.mcpName, "node", [mcpAbs], {
+        envVars,
+        toolTimeoutSec: p.codexToolTimeoutSec ?? null,
+      });
       if (!dryRun) {
         fs.mkdirSync(path.dirname(codexTomlPath), { recursive: true });
         fs.writeFileSync(codexTomlPath, next, "utf8");

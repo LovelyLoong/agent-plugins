@@ -66,6 +66,7 @@ test("1. Default install (--mode tools) registers MCPs & skills across 3 hosts, 
     assert.match(codexToml, /\[mcp_servers\.agent-dispatch-mcp\]/);
     assert.match(codexToml, /\[mcp_servers\.unity-pool-mcp\]/);
     assert.match(codexToml, /\[mcp_servers\.agent-flow-mcp\]/);
+    assert.equal((codexToml.match(/tool_timeout_sec = 1800/g) || []).length, 3);
 
     // Verify skills copied
     assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "cross-model-dispatch", "SKILL.md")), true);
@@ -283,6 +284,7 @@ test("3. Codex TOML handles inline comments on managed/following headers and emi
     assert.match(updated, /\[mcp_servers\.user_keep\] # following section/);
     assert.match(updated, /preserve-me/);
     assert.match(updated, /\[\[skills\.config\]\] # array of tables/);
+    assert.match(updated, /tool_timeout_sec = 1800/);
     assert.match(updated, /env_vars = \["AGENT_FLOW_HOME", "AGENT_FLOW_STATE_DIR"\]/);
 
     // Also test [[array_of_tables]] and single-quoted [projects.'C:/Work/#assets'] immediately following (#8, #11)
@@ -322,6 +324,7 @@ test("3. Codex TOML handles inline comments on managed/following headers and emi
     assert.equal(un.ok, true);
     const afterUn = fs.readFileSync(codexTomlPath, "utf8");
     assert.doesNotMatch(afterUn, /\[mcp_servers\.agent-flow-mcp\]/);
+    assert.doesNotMatch(afterUn, /tool_timeout_sec = 1800/);
     assert.match(afterUn, /\[projects\.'C:\/Work\/#assets'\]/);
     assert.match(afterUn, /\[\[skills\.config\]\]/);
     assert.match(afterUn, /\/tmp\/immediate\/SKILL\.md/);
