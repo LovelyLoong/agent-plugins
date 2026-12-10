@@ -4,10 +4,11 @@
  * MODULE CONTRACT CARD (ARCHITECTURE.md §4.2)
  * ----------------------------------------------------------------------------
  * Module: plugins/agent-flow/mcp-server.mjs
- * Owner: Wave 2A (`membrane`) — Wave 1 v2-aligned shell
+ * Owner: Wave 2A (`membrane`)
  * Sole State Sovereignty:
  *   Stdio JSON-RPC 2.0 MCP transport surface (`agent-flow-mcp` v2.0.0)
- *   exposing the 9 locked control-plane tools without mutating business logic.
+ *   exposing the 9 locked control-plane tools with non-blocking concurrent
+ *   dispatch, `notifications/progress` heartbeats, and clean constructor DI.
  * Strict Non-Goals:
  *   - NEVER pollute `process.stdout` with non-JSON-RPC log bytes.
  *   - NEVER bypass `core/paths.mjs` external state isolation or `core/state-machine.mjs`
@@ -18,6 +19,7 @@
  *     and routing strictly through the v2 control-plane subsystems)
  * ============================================================================
  */
+import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -43,6 +45,8 @@ export const SERVER_INFO = Object.freeze({
   name: "agent-flow-mcp",
   version: "2.0.0",
 });
+
+const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
 
 export const TOOL_DEFINITIONS = Object.freeze([
   {
@@ -226,32 +230,87 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
 ]);
 
+function makeRpcError(rpcCode, message) {
+  const err = new Error(message);
+  err.rpcCode = rpcCode;
+  return err;
+}
+
+function validatePropValue(toolName, key, val, schema) {
+  if (val === undefined) return;
+  if (!schema || typeof schema !== "object") return;
+
+  if (schema.type === "string") {
+    if (typeof val !== "string") {
+      throw makeRpcError(-32602, `Tool '${toolName}' argument '${key}' must be a string.`);
+    }
+    if (typeof schema.minLength === "number" && val.trim().length < schema.minLength) {
+      throw makeRpcError(
+        -32602,
+        `Tool '${toolName}' argument '${key}' must have length >= ${schema.minLength}.`
+      );
+    }
+  } else if (schema.type === "boolean") {
+    if (typeof val !== "boolean") {
+      throw makeRpcError(-32602, `Tool '${toolName}' argument '${key}' must be a boolean.`);
+    }
+  } else if (schema.type === "integer") {
+    if (!Number.isInteger(val)) {
+      throw makeRpcError(-32602, `Tool '${toolName}' argument '${key}' must be an integer.`);
+    }
+    if (typeof schema.minimum === "number" && val < schema.minimum) {
+      throw makeRpcError(-32602, `Tool '${toolName}' argument '${key}' must be >= ${schema.minimum}.`);
+    }
+  } else if (schema.type === "array") {
+    if (!Array.isArray(val)) {
+      throw makeRpcError(-32602, `Tool '${toolName}' argument '${key}' must be an array.`);
+    }
+  } else if (schema.type === "object") {
+    if (val === null || typeof val !== "object" || Array.isArray(val)) {
+      throw makeRpcError(-32602, `Tool '${toolName}' argument '${key}' must be a JSON object.`);
+    }
+  }
+
+  if (Array.isArray(schema.enum) && !schema.enum.includes(val)) {
+    throw makeRpcError(
+      -32602,
+      `Tool '${toolName}' argument '${key}' must be one of [${schema.enum.join(", ")}].`
+    );
+  }
+}
+
 function validateToolArgs(toolName, rawArgs) {
   const def = TOOL_DEFINITIONS.find((t) => t.name === toolName);
   if (!def) {
-    const err = new Error(`Unknown tool: ${toolName}`);
-    err.rpcCode = -32601;
-    throw err;
+    throw makeRpcError(-32601, `Unknown tool: ${toolName}`);
   }
   const obj = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
   if (typeof obj !== "object" || Array.isArray(obj)) {
-    const err = new Error(`Tool '${toolName}' arguments must be a JSON object.`);
-    err.rpcCode = -32602;
-    throw err;
+    throw makeRpcError(-32602, `Tool '${toolName}' arguments must be a JSON object.`);
   }
-  const allowed = new Set(Object.keys(def.inputSchema.properties || {}));
+  const props = def.inputSchema.properties || {};
+  const allowed = new Set(Object.keys(props));
   for (const key of Object.keys(obj)) {
+    if (obj[key] === undefined) continue;
+    // 防退化因果说明: 严格拒绝未声明参数与非法枚举值，防止绕过 MCP 工具边界注入未受控字段。
     if (!allowed.has(key)) {
-      const err = new Error(`Tool '${toolName}' received unexpected argument '${key}'.`);
-      err.rpcCode = -32602;
-      throw err;
+      throw makeRpcError(-32602, `Tool '${toolName}' received unexpected argument '${key}'.`);
     }
+    validatePropValue(toolName, key, obj[key], props[key]);
   }
   for (const req of def.inputSchema.required || []) {
     if (obj[req] === undefined || obj[req] === null) {
-      const err = new Error(`Tool '${toolName}' missing required argument '${req}'.`);
-      err.rpcCode = -32602;
-      throw err;
+      throw makeRpcError(-32602, `Tool '${toolName}' missing required argument '${req}'.`);
+    }
+  }
+  if (toolName === "flow_anchor_compile") {
+    const hasRevision = Boolean(obj.draft && obj.revisions);
+    const hasIntent = typeof obj.intent === "string" && obj.intent.trim().length > 0;
+    if (!hasRevision && !hasIntent) {
+      throw makeRpcError(
+        -32602,
+        "Tool 'flow_anchor_compile' requires either non-empty 'intent' or both 'draft' and 'revisions'."
+      );
     }
   }
   return obj;
@@ -265,6 +324,15 @@ export class AgentFlowMcpServer {
     env = process.env,
     dispatchAdapter = null,
     toolExecutor = null,
+    worktreeManager = null,
+    scheduler = null,
+    criticHub = null,
+    causalLedger = null,
+    membrane = null,
+    receiptStoreDirs = null,
+    nowFn = Date.now,
+    progressIntervalMs = DEFAULT_PROGRESS_INTERVAL_MS,
+    onProgress = null,
   } = {}) {
     this.defaultWorkspaceDir = defaultWorkspaceDir ? path.resolve(defaultWorkspaceDir) : null;
     this.stateDir = stateDir ? path.resolve(stateDir) : null;
@@ -273,6 +341,18 @@ export class AgentFlowMcpServer {
     this.dispatchAdapter =
       dispatchAdapter || createDispatchAdapter({ homeDir: this.homeDir, env: this.env });
     this.toolExecutor = toolExecutor || null;
+    this.worktreeManagerOverride = worktreeManager || null;
+    this.schedulerOverride = scheduler || null;
+    this.criticHubOverride = criticHub || null;
+    this.causalLedgerOverride = causalLedger || null;
+    this.membraneOverride = membrane || null;
+    this.receiptStoreDirs = receiptStoreDirs || null;
+    this.nowFn = typeof nowFn === "function" ? nowFn : Date.now;
+    this.progressIntervalMs = Math.max(
+      10,
+      Number.isFinite(Number(progressIntervalMs)) ? Number(progressIntervalMs) : DEFAULT_PROGRESS_INTERVAL_MS
+    );
+    this.onProgress = typeof onProgress === "function" ? onProgress : null;
     this.initialized = false;
   }
 
@@ -291,6 +371,77 @@ export class AgentFlowMcpServer {
       homeDir: this.homeDir,
       env: this.env,
     });
+  }
+
+  _resolveCollaborator(override, defaultFactory, ctx) {
+    if (typeof override === "function") return override(ctx);
+    if (override && typeof override === "object") return override;
+    return defaultFactory(ctx);
+  }
+
+  _buildWorktreeManager(runPaths) {
+    return this._resolveCollaborator(
+      this.worktreeManagerOverride,
+      () => new WorktreeAnchorManager({ runPaths, nowFn: this.nowFn }),
+      { runPaths }
+    );
+  }
+
+  _buildCausalLedger(runPaths) {
+    return this._resolveCollaborator(
+      this.causalLedgerOverride,
+      () => new CausalLedgerService({ runPaths }),
+      { runPaths }
+    );
+  }
+
+  _buildMembrane(runPaths, worktreeManager = null) {
+    return this._resolveCollaborator(
+      this.membraneOverride,
+      () =>
+        new CapabilityMembrane({
+          runPaths,
+          toolExecutor: this.toolExecutor,
+          dispatchAdapter: this.dispatchAdapter,
+          worktreeManager,
+          receiptStoreDirs: this.receiptStoreDirs,
+          env: this.env,
+          nowFn: this.nowFn,
+        }),
+      { runPaths, worktreeManager, dispatchAdapter: this.dispatchAdapter, toolExecutor: this.toolExecutor }
+    );
+  }
+
+  _buildCriticHub(runPaths, worktreeManager = null) {
+    const causalLedger = this._buildCausalLedger(runPaths);
+    return this._resolveCollaborator(
+      this.criticHubOverride,
+      () =>
+        new RulingCriticHub({
+          runPaths,
+          dispatchAdapter: this.dispatchAdapter,
+          worktreeManager,
+          causalLedger,
+          nowFn: this.nowFn,
+        }),
+      { runPaths, dispatchAdapter: this.dispatchAdapter, worktreeManager, causalLedger }
+    );
+  }
+
+  _buildScheduler(runPaths, worktreeManager, membrane, criticHub) {
+    return this._resolveCollaborator(
+      this.schedulerOverride,
+      () =>
+        new HeterogeneousScheduler({
+          runPaths,
+          dispatchAdapter: this.dispatchAdapter,
+          worktreeManager,
+          membrane,
+          criticHub,
+          nowFn: this.nowFn,
+        }),
+      { runPaths, dispatchAdapter: this.dispatchAdapter, worktreeManager, membrane, criticHub }
+    );
   }
 
   async invokeTool(toolName, rawArgs = {}) {
@@ -314,16 +465,23 @@ export class AgentFlowMcpServer {
     }
 
     if (toolName === "flow_anchor_seal") {
-      const runId = args.runId || `flow_${Date.now().toString(36)}`;
+      const runId = args.runId || `flow_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
       const runPaths = this._resolveRunPaths(runId, args);
       return sealAnchorContractToRun(runPaths, args.contract, {
         hostVendor: args.hostVendor || null,
+        nowIso: new Date(Number(this.nowFn()) || Date.now()).toISOString(),
       });
     }
 
     if (toolName === "flow_membrane_status") {
       const runPaths = this._resolveRunPaths(args.runId, args);
+      const membrane = this._buildMembrane(runPaths, null);
+      let artifactAudit = null;
+      if (args.auditArtifacts === true) {
+        artifactAudit = membrane.auditPostUnlockArtifacts({ mode: "revoke" });
+      }
       const state = loadRunState(runPaths);
+      const capabilitySurface = state.anchorContract?.sealed ? membrane.getCapabilitySurface() : null;
       return {
         ok: true,
         runId: state.runId,
@@ -337,77 +495,82 @@ export class AgentFlowMcpServer {
         worktreeAnchors: state.worktreeAnchors,
         rulingSuspension: state.rulingSuspension,
         amendments: state.amendments,
+        capabilitySurface,
+        ...(artifactAudit ? { artifactAudit } : {}),
       };
     }
 
     if (toolName === "flow_tool_invoke") {
       const runPaths = this._resolveRunPaths(args.runId, args);
-      const worktreeManager = new WorktreeAnchorManager({ runPaths });
-      const membrane = new CapabilityMembrane({
-        runPaths,
-        toolExecutor: this.toolExecutor,
-        dispatchAdapter: this.dispatchAdapter,
-        worktreeManager,
+      const worktreeManager = this._buildWorktreeManager(runPaths);
+      const membrane = this._buildMembrane(runPaths, worktreeManager);
+      return membrane.invokeManagedTool({
+        lockId: args.lockId,
+        toolName: args.toolName,
+        args: args.args || {},
+        targetPaths: args.targetPaths || [],
+        actorRole: args.actorRole || "host",
+        actorVendor: args.actorVendor || null,
+        receiptId: args.receiptId || null,
       });
-      return membrane.invokeManagedTool(args);
     }
 
     if (toolName === "flow_dispatch_subtask") {
       const runPaths = this._resolveRunPaths(args.runId, args);
-      const membrane = new CapabilityMembrane({
-        runPaths,
-        dispatchAdapter: this.dispatchAdapter,
+      const membrane = this._buildMembrane(runPaths, null);
+      return membrane.dispatchAutonomousSubtask({
+        prompt: args.prompt,
+        systemPrompt: args.systemPrompt ?? null,
+        isolationMode: args.isolationMode || "read-only",
+        roleId: args.roleId || "researcher",
+        tier: args.tier ?? null,
+        targetOverride: args.targetOverride ?? null,
+        targetPaths: args.targetPaths || [],
       });
-      return membrane.dispatchAutonomousSubtask(args);
     }
 
     if (toolName === "flow_verify_gate") {
       const runPaths = this._resolveRunPaths(args.runId, args);
-      const worktreeManager = new WorktreeAnchorManager({ runPaths });
-      const membrane = new CapabilityMembrane({
-        runPaths,
-        toolExecutor: this.toolExecutor,
-        dispatchAdapter: this.dispatchAdapter,
-        worktreeManager,
+      const worktreeManager = this._buildWorktreeManager(runPaths);
+      const membrane = this._buildMembrane(runPaths, worktreeManager);
+      const criticHub = this._buildCriticHub(runPaths, worktreeManager);
+      const scheduler = this._buildScheduler(runPaths, worktreeManager, membrane, criticHub);
+      return scheduler.runBlindVerification({
+        scope: args.scope || "final",
+        hostClaim: args.hostClaim || "",
+        requiredLockIds: args.requiredLockIds ?? null,
+        autoRebrain: args.autoRebrain === true,
       });
-      const criticHub = new RulingCriticHub({
-        runPaths,
-        dispatchAdapter: this.dispatchAdapter,
-        worktreeManager,
-        causalLedger: new CausalLedgerService({ runPaths }),
-      });
-      const scheduler = new HeterogeneousScheduler({
-        runPaths,
-        dispatchAdapter: this.dispatchAdapter,
-        worktreeManager,
-        membrane,
-        criticHub,
-      });
-      return scheduler.runBlindVerification(args);
     }
 
     if (toolName === "flow_escalate_conflict") {
       const runPaths = this._resolveRunPaths(args.runId, args);
-      const worktreeManager = new WorktreeAnchorManager({ runPaths });
-      const hub = new RulingCriticHub({
-        runPaths,
-        dispatchAdapter: this.dispatchAdapter,
-        worktreeManager,
-        causalLedger: new CausalLedgerService({ runPaths }),
+      const worktreeManager = this._buildWorktreeManager(runPaths);
+      const hub = this._buildCriticHub(runPaths, worktreeManager);
+      return hub.evaluateEscalationRequest({
+        claimType: args.claimType,
+        proposition: args.proposition,
+        userConstraintRef: args.userConstraintRef ?? null,
+        claimedDeadlock: args.claimedDeadlock || "",
+        evidenceSummary: args.evidenceSummary || "",
       });
-      return hub.evaluateEscalationRequest(args);
     }
 
     if (toolName === "flow_inject_ruling") {
       const runPaths = this._resolveRunPaths(args.runId, args);
-      const worktreeManager = new WorktreeAnchorManager({ runPaths });
-      const hub = new RulingCriticHub({
-        runPaths,
-        dispatchAdapter: this.dispatchAdapter,
-        worktreeManager,
-        causalLedger: new CausalLedgerService({ runPaths }),
+      const worktreeManager = this._buildWorktreeManager(runPaths);
+      const hub = this._buildCriticHub(runPaths, worktreeManager);
+      return hub.applyMasterRuling({
+        rulingId: args.rulingId,
+        action: args.action || "amend",
+        selectedOptionId: args.selectedOptionId ?? null,
+        masterDirective: args.masterDirective || "",
+        waivedLockIds: args.waivedLockIds || [],
+        addedLocks: args.addedLocks || [],
+        updatedForbiddenZones: args.updatedForbiddenZones ?? null,
+        updatedVendorConstraints: args.updatedVendorConstraints ?? null,
+        overrideAllowCleanSelfCheck: args.overrideAllowCleanSelfCheck === true,
       });
-      return hub.applyMasterRuling(args);
     }
 
     if (toolName === "flow_audit_ledger") {
@@ -416,11 +579,7 @@ export class AgentFlowMcpServer {
       if (mode === "integrity") return auditLedgerIntegrity(runPaths);
       if (mode === "drawers") return openTargetedDrawers(runPaths, args.evidenceIds || []);
       if (mode === "critic") {
-        const hub = new RulingCriticHub({
-          runPaths,
-          dispatchAdapter: this.dispatchAdapter,
-          causalLedger: new CausalLedgerService({ runPaths }),
-        });
+        const hub = this._buildCriticHub(runPaths, null);
         return hub.generateNeutralCriticReport({});
       }
       return readSpine(runPaths, {
@@ -430,12 +589,10 @@ export class AgentFlowMcpServer {
       });
     }
 
-    const err = new Error(`Unhandled tool: ${toolName}`);
-    err.rpcCode = -32601;
-    throw err;
+    throw makeRpcError(-32601, `Unhandled tool: ${toolName}`);
   }
 
-  async handleJsonRpcMessage(msg) {
+  async handleJsonRpcMessage(msg, { notify = null } = {}) {
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
       return {
         jsonrpc: "2.0",
@@ -476,7 +633,35 @@ export class AgentFlowMcpServer {
       if (method === "tools/call") {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
-        const data = await this.invokeTool(toolName, toolArgs);
+        const progressToken = params?._meta?.progressToken;
+        const emitProgress = typeof notify === "function" ? notify : this.onProgress;
+
+        let heartbeatTimer = null;
+        let tick = 0;
+        const startMs = Date.now();
+        if (progressToken !== undefined && progressToken !== null && typeof emitProgress === "function") {
+          heartbeatTimer = setInterval(() => {
+            tick += 1;
+            emitProgress({
+              jsonrpc: "2.0",
+              method: "notifications/progress",
+              params: {
+                progressToken,
+                progress: tick,
+                message: `agent-flow: ${String(toolName || "tool")} running (${Date.now() - startMs}ms)`,
+              },
+            });
+          }, this.progressIntervalMs);
+          if (typeof heartbeatTimer.unref === "function") heartbeatTimer.unref();
+        }
+
+        let data;
+        try {
+          data = await this.invokeTool(toolName, toolArgs);
+        } finally {
+          if (heartbeatTimer) clearInterval(heartbeatTimer);
+        }
+
         return {
           jsonrpc: "2.0",
           id,
@@ -523,14 +708,15 @@ export class AgentFlowMcpServer {
 }
 
 export function startStdioServer(opts = {}) {
-  const server = new AgentFlowMcpServer(opts);
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const { input = process.stdin, output = process.stdout, ...serverOpts } = opts;
+  const server = new AgentFlowMcpServer(serverOpts);
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
   const inFlight = new Set();
 
   // 防退化因果说明: process.stdout 严禁输出任何非 JSON-RPC 2.0 帧文本，否则将直接破坏宿主 MCP 客户端协议解析。
   const writeFrame = (frame) => {
-    if (!frame) return;
-    process.stdout.write(`${JSON.stringify(frame)}\n`);
+    if (!frame || output.writableEnded) return;
+    output.write(`${JSON.stringify(frame)}\n`);
   };
 
   rl.on("line", (line) => {
@@ -547,14 +733,28 @@ export function startStdioServer(opts = {}) {
       });
       return;
     }
+
+    // 防退化因果说明: 通过非阻塞并发 inFlight 集合派发每个 JSON-RPC 请求，防止慢工具调用阻塞 ping/status 等并发探活请求导致宿主误判 MCP 假死。
     const task = server
-      .handleJsonRpcMessage(parsed)
+      .handleJsonRpcMessage(parsed, { notify: writeFrame })
       .then(writeFrame)
-      .catch(() => {})
-      .finally(() => inFlight.delete(task));
+      .catch((err) => {
+        if (parsed?.id !== undefined) {
+          writeFrame({
+            jsonrpc: "2.0",
+            id: parsed.id,
+            error: { code: -32603, message: err?.message || "Internal server error" },
+          });
+        }
+      })
+      .finally(() => {
+        inFlight.delete(task);
+      });
     inFlight.add(task);
   });
 
+  server.waitForIdle = () => Promise.allSettled([...inFlight]);
+  server.close = () => rl.close();
   return server;
 }
 

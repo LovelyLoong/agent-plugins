@@ -4,10 +4,10 @@
  * MODULE CONTRACT CARD (ARCHITECTURE.md §4.2)
  * ----------------------------------------------------------------------------
  * Module: plugins/agent-flow/cli.mjs
- * Owner: Wave 2A (`membrane`) — Wave 1 v2-aligned shell
+ * Owner: Wave 2A (`membrane`)
  * Sole State Sovereignty:
  *   Structured JSON CLI entrypoint (`agent-flow` v2.0.0) mirroring the 9 MCP
- *   control-plane operations plus environment `doctor` diagnostics.
+ *   control-plane operations plus `help` and environment `doctor` diagnostics.
  * Strict Non-Goals:
  *   - NEVER embed business rules or bypass CapabilityMembrane / StateMachine.
  *   - NEVER emit v1 legacy commands (`list-actions`, `save-workflow`, etc.).
@@ -75,8 +75,39 @@ function parseJsonFlag(raw, name, fallback = undefined) {
   try {
     return JSON.parse(raw);
   } catch (err) {
-    throw new Error(`Invalid JSON for --${name}: ${err.message}`);
+    const parseErr = new Error(`Invalid JSON for --${name}: ${err.message}`);
+    parseErr.code = "INVALID_CLI_JSON";
+    throw parseErr;
   }
+}
+
+function parseOptionalIntFlag(raw, name) {
+  if (raw === undefined || raw === null || raw === false) return undefined;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 1) {
+    const err = new Error(`Invalid integer for --${name}: '${String(raw)}'`);
+    err.code = "INVALID_CLI_ARG";
+    throw err;
+  }
+  return num;
+}
+
+function stripUndefined(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+function loadJsonFileFlag(filePath, flagName) {
+  const abs = path.resolve(String(filePath));
+  if (!fs.existsSync(abs)) {
+    const err = new Error(`File not found for --${flagName}: ${normSlash(abs)}`);
+    err.code = "CLI_FILE_NOT_FOUND";
+    throw err;
+  }
+  return parseJsonFlag(fs.readFileSync(abs, "utf8").replace(/^\uFEFF/, ""), flagName);
 }
 
 export async function runCli(argv = [], opts = {}) {
@@ -129,7 +160,9 @@ export async function runCli(argv = [], opts = {}) {
 
     let dispatchCaps = null;
     try {
-      dispatchCaps = getDispatchCapabilities(workspaceDir, { homeDir, env });
+      dispatchCaps = opts.dispatchAdapter
+        ? opts.dispatchAdapter.getCapabilities(workspaceDir, { homeDir, env })
+        : getDispatchCapabilities(workspaceDir, { homeDir, env });
     } catch {
       dispatchCaps = null;
     }
@@ -161,112 +194,175 @@ export async function runCli(argv = [], opts = {}) {
     env,
     dispatchAdapter: opts.dispatchAdapter || null,
     toolExecutor: opts.toolExecutor || null,
+    worktreeManager: opts.worktreeManager || null,
+    scheduler: opts.scheduler || null,
+    criticHub: opts.criticHub || null,
+    causalLedger: opts.causalLedger || null,
+    membrane: opts.membrane || null,
+    receiptStoreDirs: opts.receiptStoreDirs || null,
+    nowFn: opts.nowFn || Date.now,
   });
 
   if (command === "status") {
     const runId = typeof flags.run === "string" ? flags.run : positionals[0];
-    return server.invokeTool("flow_membrane_status", {
-      runId,
-      auditArtifacts: flags["audit-artifacts"] === true,
-      workspaceDir,
-      stateDir,
-    });
+    return server.invokeTool(
+      "flow_membrane_status",
+      stripUndefined({
+        runId,
+        auditArtifacts: flags["audit-artifacts"] === true,
+        workspaceDir,
+        stateDir,
+      })
+    );
   }
 
   if (command === "audit") {
     const runId = typeof flags.run === "string" ? flags.run : positionals[0];
-    return server.invokeTool("flow_audit_ledger", {
-      runId,
-      mode: typeof flags.mode === "string" ? flags.mode : "spine",
-      evidenceIds: parseJsonFlag(flags["evidence-ids"], "evidence-ids", undefined),
-      workspaceDir,
-      stateDir,
-    });
+    return server.invokeTool(
+      "flow_audit_ledger",
+      stripUndefined({
+        runId,
+        mode: typeof flags.mode === "string" ? flags.mode : "spine",
+        evidenceIds: parseJsonFlag(flags["evidence-ids"], "evidence-ids", undefined),
+        fromSeq: parseOptionalIntFlag(flags["from-seq"], "from-seq"),
+        toSeq: parseOptionalIntFlag(flags["to-seq"], "to-seq"),
+        types: parseJsonFlag(flags.types, "types", undefined),
+        workspaceDir,
+        stateDir,
+      })
+    );
   }
 
   if (command === "anchor-compile") {
-    return server.invokeTool("flow_anchor_compile", {
-      intent: typeof flags.intent === "string" ? flags.intent : positionals[0] || "",
-      constraints: parseJsonFlag(flags.constraints, "constraints", []),
-      forbiddenZones: parseJsonFlag(flags["forbidden-zones"], "forbidden-zones", []),
-      vendorConstraints: parseJsonFlag(flags["vendor-constraints"], "vendor-constraints", {}),
-      exitCriteria: parseJsonFlag(flags["exit-criteria"], "exit-criteria", []),
-      workspaceDir,
-    });
+    const draft =
+      typeof flags["draft-file"] === "string"
+        ? loadJsonFileFlag(flags["draft-file"], "draft-file")
+        : parseJsonFlag(flags.draft, "draft", undefined);
+    const revisions = parseJsonFlag(flags.revisions, "revisions", undefined);
+    const intent = typeof flags.intent === "string" ? flags.intent : positionals[0];
+
+    return server.invokeTool(
+      "flow_anchor_compile",
+      stripUndefined({
+        intent: intent || undefined,
+        constraints: parseJsonFlag(flags.constraints, "constraints", undefined),
+        forbiddenZones: parseJsonFlag(flags["forbidden-zones"], "forbidden-zones", undefined),
+        vendorConstraints: parseJsonFlag(flags["vendor-constraints"], "vendor-constraints", undefined),
+        exitCriteria: parseJsonFlag(flags["exit-criteria"], "exit-criteria", undefined),
+        draft,
+        revisions,
+        workspaceDir,
+      })
+    );
   }
 
   if (command === "anchor-seal") {
-    return server.invokeTool("flow_anchor_seal", {
-      runId: typeof flags.run === "string" ? flags.run : undefined,
-      contract: parseJsonFlag(flags.contract, "contract"),
-      hostVendor: typeof flags["host-vendor"] === "string" ? flags["host-vendor"] : undefined,
-      workspaceDir,
-      stateDir,
-    });
+    const contract =
+      typeof flags["contract-file"] === "string"
+        ? loadJsonFileFlag(flags["contract-file"], "contract-file")
+        : parseJsonFlag(flags.contract, "contract", undefined);
+    return server.invokeTool(
+      "flow_anchor_seal",
+      stripUndefined({
+        runId: typeof flags.run === "string" ? flags.run : undefined,
+        contract,
+        hostVendor: typeof flags["host-vendor"] === "string" ? flags["host-vendor"] : undefined,
+        workspaceDir,
+        stateDir,
+      })
+    );
   }
 
   if (command === "invoke") {
-    return server.invokeTool("flow_tool_invoke", {
-      runId: typeof flags.run === "string" ? flags.run : positionals[0],
-      lockId: typeof flags.lock === "string" ? flags.lock : positionals[1],
-      toolName: typeof flags.tool === "string" ? flags.tool : positionals[2],
-      args: parseJsonFlag(flags.args, "args", {}),
-      targetPaths: parseJsonFlag(flags["target-paths"], "target-paths", undefined),
-      workspaceDir,
-      stateDir,
-    });
+    return server.invokeTool(
+      "flow_tool_invoke",
+      stripUndefined({
+        runId: typeof flags.run === "string" ? flags.run : positionals[0],
+        lockId: typeof flags.lock === "string" ? flags.lock : positionals[1],
+        toolName: typeof flags.tool === "string" ? flags.tool : positionals[2],
+        args: parseJsonFlag(flags.args, "args", {}),
+        targetPaths: parseJsonFlag(flags["target-paths"], "target-paths", undefined),
+        actorRole: typeof flags["actor-role"] === "string" ? flags["actor-role"] : undefined,
+        actorVendor: typeof flags["actor-vendor"] === "string" ? flags["actor-vendor"] : undefined,
+        receiptId: typeof flags["receipt-id"] === "string" ? flags["receipt-id"] : undefined,
+        workspaceDir,
+        stateDir,
+      })
+    );
   }
 
   if (command === "dispatch") {
-    return server.invokeTool("flow_dispatch_subtask", {
-      runId: typeof flags.run === "string" ? flags.run : positionals[0],
-      prompt: typeof flags.prompt === "string" ? flags.prompt : positionals[1],
-      isolationMode: typeof flags.isolation === "string" ? flags.isolation : "read-only",
-      roleId: typeof flags.role === "string" ? flags.role : undefined,
-      targetOverride: typeof flags.target === "string" ? flags.target : undefined,
-      workspaceDir,
-      stateDir,
-    });
+    return server.invokeTool(
+      "flow_dispatch_subtask",
+      stripUndefined({
+        runId: typeof flags.run === "string" ? flags.run : positionals[0],
+        prompt: typeof flags.prompt === "string" ? flags.prompt : positionals[1],
+        systemPrompt: typeof flags["system-prompt"] === "string" ? flags["system-prompt"] : undefined,
+        isolationMode: typeof flags.isolation === "string" ? flags.isolation : "read-only",
+        roleId: typeof flags.role === "string" ? flags.role : undefined,
+        tier: typeof flags.tier === "string" ? flags.tier : undefined,
+        targetOverride: typeof flags.target === "string" ? flags.target : undefined,
+        targetPaths: parseJsonFlag(flags["target-paths"], "target-paths", undefined),
+        workspaceDir,
+        stateDir,
+      })
+    );
   }
 
   if (command === "verify") {
-    return server.invokeTool("flow_verify_gate", {
-      runId: typeof flags.run === "string" ? flags.run : positionals[0],
-      scope: typeof flags.scope === "string" ? flags.scope : "final",
-      hostClaim: typeof flags.claim === "string" ? flags.claim : undefined,
-      autoRebrain: flags["auto-rebrain"] === true,
-      workspaceDir,
-      stateDir,
-    });
+    return server.invokeTool(
+      "flow_verify_gate",
+      stripUndefined({
+        runId: typeof flags.run === "string" ? flags.run : positionals[0],
+        scope: typeof flags.scope === "string" ? flags.scope : "final",
+        hostClaim: typeof flags.claim === "string" ? flags.claim : undefined,
+        requiredLockIds: parseJsonFlag(flags["required-locks"], "required-locks", undefined),
+        autoRebrain: flags["auto-rebrain"] === true,
+        workspaceDir,
+        stateDir,
+      })
+    );
   }
 
   if (command === "escalate") {
-    return server.invokeTool("flow_escalate_conflict", {
-      runId: typeof flags.run === "string" ? flags.run : positionals[0],
-      claimType: typeof flags.type === "string" ? flags.type : "explicit_constraint_conflict",
-      proposition: typeof flags.proposition === "string" ? flags.proposition : positionals[1],
-      userConstraintRef: typeof flags["constraint-ref"] === "string" ? flags["constraint-ref"] : undefined,
-      claimedDeadlock: typeof flags.deadlock === "string" ? flags.deadlock : undefined,
-      workspaceDir,
-      stateDir,
-    });
+    return server.invokeTool(
+      "flow_escalate_conflict",
+      stripUndefined({
+        runId: typeof flags.run === "string" ? flags.run : positionals[0],
+        claimType: typeof flags.type === "string" ? flags.type : "constraint_conflict",
+        proposition: typeof flags.proposition === "string" ? flags.proposition : positionals[1],
+        userConstraintRef: typeof flags["constraint-ref"] === "string" ? flags["constraint-ref"] : undefined,
+        claimedDeadlock: typeof flags.deadlock === "string" ? flags.deadlock : undefined,
+        evidenceSummary: typeof flags["evidence-summary"] === "string" ? flags["evidence-summary"] : undefined,
+        workspaceDir,
+        stateDir,
+      })
+    );
   }
 
   if (command === "ruling") {
-    return server.invokeTool("flow_inject_ruling", {
-      runId: typeof flags.run === "string" ? flags.run : positionals[0],
-      rulingId: typeof flags["ruling-id"] === "string" ? flags["ruling-id"] : positionals[1],
-      action: typeof flags.action === "string" ? flags.action : "amend",
-      selectedOptionId: typeof flags.option === "string" ? flags.option : undefined,
-      masterDirective: typeof flags.directive === "string" ? flags.directive : "",
-      waivedLockIds: parseJsonFlag(flags["waive-locks"], "waive-locks", undefined),
-      overrideAllowCleanSelfCheck: flags["override-self-check"] === true,
-      workspaceDir,
-      stateDir,
-    });
+    return server.invokeTool(
+      "flow_inject_ruling",
+      stripUndefined({
+        runId: typeof flags.run === "string" ? flags.run : positionals[0],
+        rulingId: typeof flags["ruling-id"] === "string" ? flags["ruling-id"] : positionals[1],
+        action: typeof flags.action === "string" ? flags.action : "amend",
+        selectedOptionId: typeof flags.option === "string" ? flags.option : undefined,
+        masterDirective: typeof flags.directive === "string" ? flags.directive : "",
+        waivedLockIds: parseJsonFlag(flags["waive-locks"], "waive-locks", undefined),
+        addedLocks: parseJsonFlag(flags["add-locks"], "add-locks", undefined),
+        updatedForbiddenZones: parseJsonFlag(flags["forbidden-zones"], "forbidden-zones", undefined),
+        updatedVendorConstraints: parseJsonFlag(flags["vendor-constraints"], "vendor-constraints", undefined),
+        overrideAllowCleanSelfCheck: flags["override-self-check"] === true,
+        workspaceDir,
+        stateDir,
+      })
+    );
   }
 
-  throw new Error(`Unknown command: ${command}`);
+  const err = new Error(`Unknown command: ${command}`);
+  err.code = "UNKNOWN_CLI_COMMAND";
+  throw err;
 }
 
 export function isDirectEntrypoint() {
