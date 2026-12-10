@@ -1,7 +1,0 @@
-{
-  "id": "agent.fix",
-  "transport": "agent",
-  "sideEffect": "workspace-write",
-  "cacheable": false,
-  "description": "Apply targeted workspace edits from projected error evidence"
-}

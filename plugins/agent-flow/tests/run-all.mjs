@@ -1,7 +1,18 @@
 #!/usr/bin/env node
 /**
- * Master Test Runner for plugins/agent-flow/tests/.
- * Runs all existing *.test.mjs suites and reports structured JSON results with exact exit code.
+ * ============================================================================
+ * MODULE CONTRACT CARD (ARCHITECTURE.md §4.2)
+ * ----------------------------------------------------------------------------
+ * Module: plugins/agent-flow/tests/run-all.mjs
+ * Owner: Wave 1 initial v2 runner; Wave 3 (`redteam`) finalizes full ordering
+ * Sole State Sovereignty:
+ *   Discovers and executes all v2 `*.test.mjs` suites under `plugins/agent-flow/tests/`
+ *   and emits structured JSON summary with strict non-zero exit on any failure.
+ * Strict Non-Goals:
+ *   - NEVER run v1 legacy tests or skip failing suites.
+ * Linked Pre-Mortem Breakers:
+ *   - All 8 Adversarial Redlines gate (ARCHITECTURE.md §4.3)
+ * ============================================================================
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -11,12 +22,11 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PREFERRED_ORDER = [
-  "core.test.mjs",
-  "transports.test.mjs",
-  "engine.test.mjs",
-  "policies.test.mjs",
-  "mcp-server.test.mjs",
-  "templates.test.mjs",
+  "foundation.test.mjs",
+  "membrane.test.mjs",
+  "scheduler.test.mjs",
+  "governance.test.mjs",
+  "adversarial-eight.test.mjs",
 ];
 
 function discoverSuites() {

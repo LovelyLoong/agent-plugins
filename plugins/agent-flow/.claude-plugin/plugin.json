@@ -1,13 +1,17 @@
 {
   "name": "agent-flow",
-  "version": "1.0.0",
-  "description": "Durable composable orchestration and cross-harness handoff fabric for heterogeneous agents, MCP tools, CLIs, and HTTP APIs.",
+  "version": "2.0.0",
+  "description": "Capability Membrane & Lightweight Worktree Control Plane for heterogeneous coding agents with two-layer causal evidence governance.",
   "author": {
     "name": "LovelyLoong",
     "url": "https://github.com/LovelyLoong"
   },
   "homepage": "https://github.com/LovelyLoong/agent-plugins",
-  "repository": "https://github.com/LovelyLoong/agent-plugins",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LovelyLoong/agent-plugins",
+    "license": "MIT"
+  },
   "license": "MIT",
   "skills": "./skills/"
 }

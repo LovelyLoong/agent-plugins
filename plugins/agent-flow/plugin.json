@@ -1,8 +1,8 @@
 {
   "name": "agent-flow",
-  "displayName": "Agent Flow (Durable Composable Orchestration & Handoff Fabric)",
-  "description": "Zero-dependency durable workflow engine with 3-tier overlay registry, 6 protocol-family transports (CLI, MCP, HTTP, Agent, Module, Composite), CAS skip-on-resume, <=2KB cross-harness HandoffCapsules, and evidence-only policy gates.",
-  "version": "1.0.0",
+  "displayName": "Agent Flow v2 (Capability Membrane & Lightweight Worktree Control Plane)",
+  "description": "Zero-dependency v2 control plane uniting a Stateful Capability Token Membrane, on-demand lightweight Git worktree anchors, heterogeneous blind verification with 2-strike re-brain and parallel race, an immutable two-layer Causal Evidence Ledger, and a 3-stage anti-interruption funnel with zero-compute Master rulings.",
+  "version": "2.0.0",
   "author": {
     "name": "LovelyLoong",
     "url": "https://github.com/LovelyLoong"
@@ -13,8 +13,8 @@
     "url": "https://github.com/LovelyLoong/agent-plugins.git"
   },
   "suggestedPrompts": [
-    "List available agent-flow actions and workflows",
-    "Validate and dry-run test a multi-model workflow recipe with --mock",
-    "Resume a suspended agent-flow run from a HandoffCapsule signal"
+    "Compile 2 to 5 rigid capability locks for this complex task with agent-flow",
+    "Inspect the active agent-flow capability membrane status and token ledger",
+    "Inject a Master ruling amendment to resume a frozen agent-flow run"
   ]
 }

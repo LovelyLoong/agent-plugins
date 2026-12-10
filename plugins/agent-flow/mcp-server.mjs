@@ -1,410 +1,248 @@
 #!/usr/bin/env node
 /**
- * Standard Standalone MCP Server (Stdio JSON-RPC 2.0) for Agent Flow (`agent-flow-mcp`).
- *
- * Exposes all 11 tools:
- *   flow_list_actions, flow_list_workflows, flow_save_action, flow_save_workflow,
- *   flow_validate, flow_test, flow_run, flow_submit, flow_resume, flow_status, flow_invoke_tool
- *
- * Guarantees:
- *  - Stdout purity: ONLY newline-delimited JSON-RPC 2.0 frames are written to process.stdout.
- *  - Non-blocking concurrent JSON-RPC dispatch via `inFlight` Promise Set so slow runs never
- *    block `ping`, `flow_status`, or `flow_invoke_tool`.
- *  - Standard MCP `notifications/progress` heartbeats when callers supply `_meta.progressToken`.
- *  - Scoped Capability Gateway (`flow_invoke_tool`) validates & consumes step-scoped lease
- *    tokens via `LeaseManager` and executes actions through `FlowEngine.execAction()` so
- *    RO guards, compensation hooks, and event-log provenance always apply.
+ * ============================================================================
+ * MODULE CONTRACT CARD (ARCHITECTURE.md §4.2)
+ * ----------------------------------------------------------------------------
+ * Module: plugins/agent-flow/mcp-server.mjs
+ * Owner: Wave 2A (`membrane`) — Wave 1 v2-aligned shell
+ * Sole State Sovereignty:
+ *   Stdio JSON-RPC 2.0 MCP transport surface (`agent-flow-mcp` v2.0.0)
+ *   exposing the 9 locked control-plane tools without mutating business logic.
+ * Strict Non-Goals:
+ *   - NEVER pollute `process.stdout` with non-JSON-RPC log bytes.
+ *   - NEVER bypass `core/paths.mjs` external state isolation or `core/state-machine.mjs`
+ *     transition invariants.
+ *   - NEVER ship v1 legacy DAG/template tools (`flow_list_actions`, etc.).
+ * Linked Pre-Mortem Breakers:
+ *   - Breaker #1, #2, #3 (Transport entry surface enforcing argument validation
+ *     and routing strictly through the v2 control-plane subsystems)
+ * ============================================================================
  */
-import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { ArtifactBlackboard } from "./core/blackboard.mjs";
-import { isPathInsideRoot, normKey, normSlash } from "./core/dispatch-bridge.mjs";
-import { FlowEngine } from "./core/engine.mjs";
+import { createDispatchAdapter } from "./core/dispatch-adapter.mjs";
+import { auditLedgerIntegrity, openTargetedDrawers, readSpine } from "./core/ledger-store.mjs";
+import { resolveRunPaths } from "./core/paths.mjs";
+import { loadRunState } from "./core/state-machine.mjs";
 import {
-  appendRunEvent,
-  loadRunEvents,
-  readRunMeta,
-  replayRunState,
-} from "./core/event-log.mjs";
-import { runMockWorkflow } from "./core/mock-runner.mjs";
-import { resolveRunsBaseDir } from "./core/paths.mjs";
-import { assertSafeId, createDefaultRegistry } from "./core/registry.mjs";
-import { validateAction, validateWorkflow } from "./core/validator.mjs";
-import { computeActionDigest, LeaseManager } from "./gateway/lease-manager.mjs";
-import { createDefaultPolicyResolver } from "./policies/index.mjs";
-
-const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
-const PROGRESS_TRACKED_TOOLS = new Set(["flow_run", "flow_resume", "flow_invoke_tool", "flow_test"]);
-
-function resolveProgressIntervalMs(override, env = process.env) {
-  const raw = override ?? env?.AGENT_FLOW_PROGRESS_INTERVAL_MS;
-  const n = Number(raw);
-  if (Number.isFinite(n) && n > 0) {
-    return Math.max(50, Math.floor(n));
-  }
-  return DEFAULT_PROGRESS_INTERVAL_MS;
-}
-
-function createProgressReporter(progressToken, notify, { intervalMs = DEFAULT_PROGRESS_INTERVAL_MS, initialMessage = "running" } = {}) {
-  const validToken = typeof progressToken === "string" || typeof progressToken === "number";
-  if (!validToken || typeof notify !== "function") {
-    return {
-      active: false,
-      emit() {},
-      setMessage() {},
-      stop() {},
-    };
-  }
-  let seq = 0;
-  let stopped = false;
-  let currentMessage = String(initialMessage || "running");
-  const startedAt = Date.now();
-
-  const emit = (message) => {
-    if (stopped) return;
-    if (typeof message === "string" && message.trim()) {
-      currentMessage = message.trim();
-    }
-    seq += 1;
-    const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
-    try {
-      notify({
-        jsonrpc: "2.0",
-        method: "notifications/progress",
-        params: {
-          progressToken,
-          progress: seq,
-          message: `${currentMessage} (${elapsedSec}s)`,
-        },
-      });
-    } catch {}
-  };
-
-  const setMessage = (message) => {
-    if (typeof message === "string" && message.trim()) {
-      currentMessage = message.trim();
-    }
-  };
-
-  const timer = setInterval(() => emit(), Math.max(50, Math.floor(intervalMs)));
-  timer.unref?.();
-
-  return {
-    active: true,
-    emit,
-    setMessage,
-    stop() {
-      if (stopped) return;
-      stopped = true;
-      clearInterval(timer);
-    },
-  };
-}
+  compileAnchorDraft,
+  reviseAnchorDraft,
+  sealAnchorContractToRun,
+} from "./membrane/anchor-compiler.mjs";
+import { CapabilityMembrane } from "./membrane/capability-membrane.mjs";
+import { WorktreeAnchorManager } from "./worktree/anchor-manager.mjs";
+import { HeterogeneousScheduler } from "./scheduler/heterogeneous-scheduler.mjs";
+import { CausalLedgerService } from "./governance/causal-ledger.mjs";
+import { RulingCriticHub } from "./governance/ruling-critic-hub.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const SERVER_INFO = Object.freeze({
   name: "agent-flow-mcp",
-  version: "1.0.0",
+  version: "2.0.0",
 });
 
 export const TOOL_DEFINITIONS = Object.freeze([
   {
-    name: "flow_list_actions",
+    name: "flow_anchor_compile",
     description:
-      "List available actions across the 3-tier overlay registry (builtin < user < project).",
+      "Compile natural-language intent and hard constraints into a minimal 2-5 rigid capability lock draft (or revise an existing draft) for Master confirmation.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        workspaceDir: { type: "string", description: "Workspace directory for project overlay." },
-        scope: {
-          type: "string",
-          enum: ["builtin", "user", "project"],
-          description: "Optional scope filter.",
-        },
-        homeDir: { type: "string", description: "Optional user home override." },
-      },
-    },
-  },
-  {
-    name: "flow_list_workflows",
-    description:
-      "List available workflow recipes across the 3-tier overlay registry (builtin < user < project).",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        workspaceDir: { type: "string", description: "Workspace directory for project overlay." },
-        scope: {
-          type: "string",
-          enum: ["builtin", "user", "project"],
-          description: "Optional scope filter.",
-        },
-        homeDir: { type: "string", description: "Optional user home override." },
-      },
-    },
-  },
-  {
-    name: "flow_save_action",
-    description:
-      "Validate and persist an action manifest to the user (default, zero repo writes) or project registry layer.",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["action"],
-      properties: {
-        action: { type: "object", description: "Action manifest JSON object." },
-        scope: {
-          type: "string",
-          enum: ["user", "project"],
-          default: "user",
-          description: "Target registry layer (default: user).",
-        },
-        overwrite: { type: "boolean", default: false },
+        intent: { type: "string", minLength: 1 },
+        constraints: { type: "array", items: { type: "string" } },
+        forbiddenZones: { type: "array", items: { type: "string" } },
+        vendorConstraints: { type: "object" },
+        exitCriteria: { type: "array" },
+        draft: { type: "object" },
+        revisions: { type: "object" },
         workspaceDir: { type: "string" },
-        homeDir: { type: "string" },
       },
     },
   },
   {
-    name: "flow_save_workflow",
+    name: "flow_anchor_seal",
     description:
-      "Validate and persist a declarative workflow recipe to the user (default, zero repo writes) or project registry layer.",
+      "Seal a Master-confirmed 2-5 lock anchor contract into external run state and open the Stateful Capability Token Membrane.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["workflow"],
+      required: ["contract"],
       properties: {
-        workflow: { type: "object", description: "Workflow recipe JSON object." },
-        scope: {
-          type: "string",
-          enum: ["user", "project"],
-          default: "user",
-          description: "Target registry layer (default: user).",
-        },
-        overwrite: { type: "boolean", default: false },
-        workspaceDir: { type: "string" },
-        homeDir: { type: "string" },
-      },
-    },
-  },
-  {
-    name: "flow_validate",
-    description:
-      "Statically validate a workflow (by ID or object) or action manifest (JSON Schema, DAG cycles, composite depth, input bindings).",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        workflow: {
-          oneOf: [{ type: "string", minLength: 1 }, { type: "object" }],
-          description: "Workflow ID or inline workflow recipe object.",
-        },
-        action: { type: "object", description: "Inline action manifest object to validate." },
-        maxCompositeDepth: { type: "integer", minimum: 1, default: 5 },
-        workspaceDir: { type: "string" },
-        homeDir: { type: "string" },
-      },
-    },
-  },
-  {
-    name: "flow_test",
-    description:
-      "Run a workflow through the zero-token --mock sandbox executor (validates first, zero external calls, zero workspace writes).",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["workflow"],
-      properties: {
-        workflow: {
-          oneOf: [{ type: "string", minLength: 1 }, { type: "object" }],
-          description: "Workflow ID or inline workflow recipe object.",
-        },
-        params: { type: "object", default: {} },
-        mocks: { type: "object", default: {} },
-        resumeSignals: { type: "array", default: [] },
-        workspaceDir: { type: "string" },
-        homeDir: { type: "string" },
-      },
-    },
-  },
-  {
-    name: "flow_run",
-    description:
-      "Execute a durable workflow recipe with CAS event logging, pluggable policies, RO guards, and HandoffCapsule v1 suspend support. Workflows with triggerMode='manual' (including built-in wf-multi-plan, wf-compile-fix-review, and wf-config-table) are experimental/manual-only and MUST NEVER be auto-triggered from semantic intent or hooks — only pass manualConfirm: true when the user explicitly requested running that workflow.",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["workflowId"],
-      properties: {
-        workflowId: { type: "string", minLength: 1 },
-        params: { type: "object", default: {} },
         runId: { type: "string", minLength: 1 },
-        harness: { type: "string", default: "mcp" },
-        manualConfirm: {
-          type: "boolean",
-          default: false,
-          description:
-            "Required (true) to execute any workflow with triggerMode='manual'. Set true ONLY when the user explicitly requested running this workflow manually in the current conversation; NEVER set true proactively.",
-        },
+        contract: { type: "object" },
+        hostVendor: { type: "string" },
         workspaceDir: { type: "string" },
-        runsDir: { type: "string" },
-        homeDir: { type: "string" },
-        maxCompositeDepth: { type: "integer", minimum: 1, default: 5 },
-        allowExternalStateDir: { type: "boolean", default: false },
+        stateDir: { type: "string" },
       },
     },
   },
   {
-    name: "flow_submit",
+    name: "flow_membrane_status",
     description:
-      "Submit a non-blocking durable workflow run in a detached background worker and return runId immediately (immune to client MCP call timeouts; poll with flow_status and resume with flow_resume). Workflows with triggerMode='manual' require manualConfirm: true ONLY when explicitly requested by the user.",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["workflowId"],
-      properties: {
-        workflowId: { type: "string", minLength: 1 },
-        params: { type: "object", default: {} },
-        runId: { type: "string", minLength: 1 },
-        harness: { type: "string", default: "mcp" },
-        manualConfirm: {
-          type: "boolean",
-          default: false,
-          description:
-            "Required (true) to submit any workflow with triggerMode='manual'. Set true ONLY when the user explicitly requested running this workflow manually in the current conversation; NEVER set true proactively.",
-        },
-        workspaceDir: { type: "string" },
-        runsDir: { type: "string" },
-        homeDir: { type: "string" },
-        maxCompositeDepth: { type: "integer", minimum: 1, default: 5 },
-        allowExternalStateDir: { type: "boolean", default: false },
-      },
-    },
-  },
-  {
-    name: "flow_resume",
-    description:
-      "Resume a suspended workflow run from any harness using only runId + signal (loads workflowId, params, and workspaceDir from meta.json; 100% CAS skip of completed steps).",
+      "Inspect live 5-state lifecycle status, unlocked/locked/revoked capability tokens, entropy budget, write-polluted vendors, worktree anchors, and active Master ruling suspension.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["runId"],
       properties: {
         runId: { type: "string", minLength: 1 },
-        signal: { description: "Approval or decision signal payload." },
-        harness: { type: "string", default: "mcp" },
-        paramsOverride: { type: "object" },
+        auditArtifacts: { type: "boolean", default: false },
         workspaceDir: { type: "string" },
-        runsDir: { type: "string" },
-        homeDir: { type: "string" },
-        allowExternalStateDir: { type: "boolean", default: false },
+        stateDir: { type: "string" },
       },
     },
   },
   {
-    name: "flow_status",
+    name: "flow_tool_invoke",
     description:
-      "Inspect durable status, receipts, artifacts, recent events, and HandoffCapsule v1 of a workflow run.",
+      "Invoke a managed tool through the Capability Membrane (enforces prerequisite locks, semantic assertions, artifact fingerprinting, cleanroom anchoring, and Drawer evidence logging).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["runId", "lockId", "toolName"],
+      properties: {
+        runId: { type: "string", minLength: 1 },
+        lockId: { type: "string", minLength: 1 },
+        toolName: { type: "string", minLength: 1 },
+        args: { type: "object", default: {} },
+        targetPaths: { type: "array", items: { type: "string" } },
+        actorRole: { type: "string" },
+        actorVendor: { type: "string" },
+        receiptId: { type: "string" },
+        workspaceDir: { type: "string" },
+        stateDir: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "flow_dispatch_subtask",
+    description:
+      "Dispatch an autonomous cross-vendor subtask via agent-dispatch (open from t=0; automatically tracks write-polluted vendors for shared-write calls).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["runId", "prompt"],
+      properties: {
+        runId: { type: "string", minLength: 1 },
+        prompt: { type: "string", minLength: 1 },
+        systemPrompt: { type: "string" },
+        isolationMode: { type: "string", enum: ["read-only", "shared-write"], default: "read-only" },
+        roleId: { type: "string" },
+        tier: { type: "string" },
+        targetOverride: { type: "string" },
+        targetPaths: { type: "array", items: { type: "string" } },
+        workspaceDir: { type: "string" },
+        stateDir: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "flow_verify_gate",
+    description:
+      "Trigger milestone or final heterogeneous blind verification on a frozen read-only worktree anchor with polluted-vendor avoidance, 2-strike forced re-brain, and monotonic defect circuit breaking.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["runId"],
       properties: {
         runId: { type: "string", minLength: 1 },
-        tail: { type: "integer", minimum: 1, default: 30 },
-        artifactKey: { type: "string" },
+        scope: { type: "string", enum: ["milestone", "final"], default: "final" },
+        hostClaim: { type: "string" },
+        requiredLockIds: { type: "array", items: { type: "string" } },
+        autoRebrain: { type: "boolean", default: false },
         workspaceDir: { type: "string" },
-        runsDir: { type: "string" },
-        homeDir: { type: "string" },
-        allowExternalStateDir: { type: "boolean", default: false },
+        stateDir: { type: "string" },
       },
     },
   },
   {
-    name: "flow_invoke_tool",
+    name: "flow_escalate_conflict",
     description:
-      "Scoped Capability Gateway: verify & consume a step-scoped leaseToken, execute an allowlisted action through FlowEngine.execAction() (with RO guards, compensation, and provenance logging).",
+      "Submit an explicit user-constraint conflict or irreversible business fork to the 3-stage anti-interruption funnel and heterogeneous read-only refutation probe.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["leaseToken", "actionId"],
+      required: ["runId", "claimType", "proposition"],
       properties: {
-        leaseToken: { type: "string", minLength: 1 },
-        actionId: { type: "string", minLength: 1 },
-        input: { type: "object", default: {} },
-        runsDir: { type: "string" },
+        runId: { type: "string", minLength: 1 },
+        claimType: { type: "string", minLength: 1 },
+        proposition: { type: "string", minLength: 1 },
+        userConstraintRef: { type: "string" },
+        claimedDeadlock: { type: "string" },
+        evidenceSummary: { type: "string" },
         workspaceDir: { type: "string" },
-        homeDir: { type: "string" },
-        allowExternalStateDir: { type: "boolean", default: false },
+        stateDir: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "flow_inject_ruling",
+    description:
+      "Hot-inject a Master ruling amendment (or terminate the run) from zero-compute awaiting_ruling suspension and resume seamlessly from the frozen anchor.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["runId", "rulingId"],
+      properties: {
+        runId: { type: "string", minLength: 1 },
+        rulingId: { type: "string", minLength: 1 },
+        action: { type: "string", enum: ["amend", "terminate"], default: "amend" },
+        selectedOptionId: { type: "string" },
+        masterDirective: { type: "string" },
+        waivedLockIds: { type: "array", items: { type: "string" } },
+        addedLocks: { type: "array" },
+        updatedForbiddenZones: { type: "array", items: { type: "string" } },
+        updatedVendorConstraints: { type: "object" },
+        overrideAllowCleanSelfCheck: { type: "boolean", default: false },
+        workspaceDir: { type: "string" },
+        stateDir: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "flow_audit_ledger",
+    description:
+      "Inspect the immutable Two-Layer Causal Evidence Ledger (Layer 1 Spine projection, cryptographic integrity audit, bounded targeted Layer 2 Drawer opening, or Neutral Critic report).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["runId"],
+      properties: {
+        runId: { type: "string", minLength: 1 },
+        mode: { type: "string", enum: ["spine", "integrity", "drawers", "critic"], default: "spine" },
+        evidenceIds: { type: "array", items: { type: "string" } },
+        fromSeq: { type: "integer", minimum: 1 },
+        toSeq: { type: "integer", minimum: 1 },
+        types: { type: "array", items: { type: "string" } },
+        workspaceDir: { type: "string" },
+        stateDir: { type: "string" },
       },
     },
   },
 ]);
 
-function matchesPropSchema(val, propSchema) {
-  if (!propSchema || typeof propSchema !== "object") return true;
-  if (Array.isArray(propSchema.oneOf)) {
-    return propSchema.oneOf.some((branch) => matchesPropSchema(val, branch));
-  }
-  if (propSchema.type === "string") {
-    if (typeof val !== "string") return false;
-    if (typeof propSchema.minLength === "number" && val.length < propSchema.minLength) return false;
-    if (Array.isArray(propSchema.enum) && !propSchema.enum.includes(val)) return false;
-    return true;
-  }
-  if (propSchema.type === "boolean") {
-    return typeof val === "boolean";
-  }
-  if (propSchema.type === "integer") {
-    if (typeof val !== "number" || !Number.isInteger(val)) return false;
-    if (typeof propSchema.minimum === "number" && val < propSchema.minimum) return false;
-    return true;
-  }
-  if (propSchema.type === "number") {
-    if (typeof val !== "number" || !Number.isFinite(val)) return false;
-    if (typeof propSchema.minimum === "number" && val < propSchema.minimum) return false;
-    return true;
-  }
-  if (propSchema.type === "object") {
-    return val !== null && typeof val === "object" && !Array.isArray(val);
-  }
-  if (propSchema.type === "array") {
-    return Array.isArray(val);
-  }
-  return true;
-}
-
-function validateToolArgs(toolName, args) {
+function validateToolArgs(toolName, rawArgs) {
   const def = TOOL_DEFINITIONS.find((t) => t.name === toolName);
   if (!def) {
     const err = new Error(`Unknown tool: ${toolName}`);
     err.rpcCode = -32601;
     throw err;
   }
-  const obj = args === undefined || args === null ? {} : args;
+  const obj = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
   if (typeof obj !== "object" || Array.isArray(obj)) {
     const err = new Error(`Tool '${toolName}' arguments must be a JSON object.`);
     err.rpcCode = -32602;
     throw err;
   }
-  const props = def.inputSchema.properties || {};
-  const allowed = new Set(Object.keys(props));
-  for (const k of Object.keys(obj)) {
-    if (!allowed.has(k)) {
-      const err = new Error(`Tool '${toolName}' received unexpected argument '${k}'.`);
-      err.rpcCode = -32602;
-      throw err;
-    }
-    const val = obj[k];
-    if (val !== undefined && !matchesPropSchema(val, props[k])) {
-      const err = new Error(
-        `Tool '${toolName}' argument '${k}' has invalid type/value (expected ${props[k]?.type || "valid schema"}).`
-      );
+  const allowed = new Set(Object.keys(def.inputSchema.properties || {}));
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      const err = new Error(`Tool '${toolName}' received unexpected argument '${key}'.`);
       err.rpcCode = -32602;
       throw err;
     }
@@ -422,643 +260,183 @@ function validateToolArgs(toolName, args) {
 export class AgentFlowMcpServer {
   constructor({
     defaultWorkspaceDir = null,
-    runsDir = null,
+    stateDir = null,
     homeDir = os.homedir(),
     env = process.env,
-    policyResolver = null,
-    leaseManager = null,
-    agentHandler = null,
-    extraLayers = null,
-    allowExternalStateDir = false,
-    progressIntervalMs = null,
+    dispatchAdapter = null,
+    toolExecutor = null,
   } = {}) {
     this.defaultWorkspaceDir = defaultWorkspaceDir ? path.resolve(defaultWorkspaceDir) : null;
-    this.env = env || process.env;
+    this.stateDir = stateDir ? path.resolve(stateDir) : null;
     this.homeDir = homeDir || os.homedir();
-    this.defaultRunsDir = runsDir
-      ? path.resolve(runsDir)
-      : leaseManager?.runsDir
-        ? path.resolve(leaseManager.runsDir)
-        : resolveRunsBaseDir({ homeDir: this.homeDir, env: this.env });
-    this.runsDir = this.defaultRunsDir;
-    this.policyResolver =
-      typeof policyResolver === "function" ? policyResolver : createDefaultPolicyResolver();
-    this.defaultLeaseManager =
-      leaseManager || new LeaseManager({ runsDir: this.defaultRunsDir });
-    this.agentHandler = agentHandler || null;
-    this.extraLayers = extraLayers || null;
-    this.allowExternalStateDir = Boolean(allowExternalStateDir);
-    this.progressIntervalMs = resolveProgressIntervalMs(progressIntervalMs, this.env);
+    this.env = env || process.env;
+    this.dispatchAdapter =
+      dispatchAdapter || createDispatchAdapter({ homeDir: this.homeDir, env: this.env });
+    this.toolExecutor = toolExecutor || null;
     this.initialized = false;
-    this.activeRequests = new Map();
   }
 
-  _resolveRunsDir(args = {}) {
-    if (typeof args.runsDir === "string" && args.runsDir.trim()) {
-      return path.resolve(args.runsDir);
-    }
-    if (typeof args.homeDir === "string" && args.homeDir.trim()) {
-      return resolveRunsBaseDir({ homeDir: path.resolve(args.homeDir), env: this.env });
-    }
-    return this.defaultRunsDir;
-  }
-
-  _resolveHomeDir(args = {}) {
-    if (typeof args.homeDir === "string" && args.homeDir.trim()) {
-      return path.resolve(args.homeDir);
-    }
-    return this.homeDir;
-  }
-
-  _resolveWorkspaceDir(args = {}, fallbackDir = null) {
+  _resolveWorkspace(args = {}) {
     if (typeof args.workspaceDir === "string" && args.workspaceDir.trim()) {
       return path.resolve(args.workspaceDir);
     }
-    if (fallbackDir && typeof fallbackDir === "string" && fallbackDir.trim()) {
-      return path.resolve(fallbackDir);
-    }
-    if (this.defaultWorkspaceDir) return this.defaultWorkspaceDir;
-    return process.cwd();
+    return this.defaultWorkspaceDir || process.cwd();
   }
 
-  _getLeaseManager(effectiveRunsDir, workspaceDir = null) {
-    if (path.resolve(effectiveRunsDir) === path.resolve(this.defaultLeaseManager.runsDir)) {
-      return this.defaultLeaseManager;
-    }
-    return new LeaseManager({ runsDir: effectiveRunsDir, defaultWorkspaceDir: workspaceDir });
-  }
-
-  _createRegistry({ workspaceDir, homeDir }) {
-    return createDefaultRegistry({
-      workspaceDir,
-      homeDir,
+  _resolveRunPaths(runId, args = {}) {
+    return resolveRunPaths({
+      runId,
+      stateDir: args.stateDir || this.stateDir,
+      workspaceDir: this._resolveWorkspace(args),
+      homeDir: this.homeDir,
       env: this.env,
-      extraLayers: this.extraLayers || undefined,
     });
   }
 
-  _peekRunMeta(runsDir, runId) {
-    try {
-      assertSafeId(runId, "runId");
-      const runDir = path.resolve(path.join(runsDir, runId));
-      if (!isPathInsideRoot(runDir, runsDir)) return null;
-      return readRunMeta(runDir);
-    } catch {
-      return null;
-    }
-  }
-
-  _createEngine({ registry, runsDir, workspaceDir, homeDir, allowExternalStateDir }) {
-    const leaseManager = this._getLeaseManager(runsDir, workspaceDir);
-    return new FlowEngine({
-      registry,
-      runsDir,
-      workspaceDir,
-      policyResolver: this.policyResolver,
-      leaseManager,
-      agentHandler: this.agentHandler,
-      env: this.env,
-      homeDir,
-      allowExternalStateDir: Boolean(allowExternalStateDir || this.allowExternalStateDir),
-    });
-  }
-
-  async invokeTool(toolName, rawArgs = {}, { signal = null, progress = null } = {}) {
+  async invokeTool(toolName, rawArgs = {}) {
     const args = validateToolArgs(toolName, rawArgs);
-    const homeDir = this._resolveHomeDir(args);
 
-    if (toolName === "flow_list_actions") {
-      const workspaceDir = this._resolveWorkspaceDir(args);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      let actions = registry.listActions();
-      if (args.scope) {
-        actions = actions.filter((a) => a._scope === args.scope);
+    if (toolName === "flow_anchor_compile") {
+      if (args.draft && args.revisions) {
+        return { ok: true, draft: reviseAnchorDraft(args.draft, args.revisions) };
       }
       return {
         ok: true,
-        count: actions.length,
-        actions: actions.map((a) => ({
-          id: a.id,
-          transport: a.transport,
-          sideEffect: a.sideEffect || "read-only",
-          scope: a._scope || null,
-          description: a.description || "",
-        })),
+        draft: compileAnchorDraft({
+          intent: args.intent,
+          constraints: args.constraints || [],
+          forbiddenZones: args.forbiddenZones || [],
+          vendorConstraints: args.vendorConstraints || {},
+          exitCriteria: args.exitCriteria || [],
+          workspaceDir: this._resolveWorkspace(args),
+        }),
       };
     }
 
-    if (toolName === "flow_list_workflows") {
-      const workspaceDir = this._resolveWorkspaceDir(args);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      let workflows = registry.listWorkflows();
-      if (args.scope) {
-        workflows = workflows.filter((w) => w._scope === args.scope);
-      }
+    if (toolName === "flow_anchor_seal") {
+      const runId = args.runId || `flow_${Date.now().toString(36)}`;
+      const runPaths = this._resolveRunPaths(runId, args);
+      return sealAnchorContractToRun(runPaths, args.contract, {
+        hostVendor: args.hostVendor || null,
+      });
+    }
+
+    if (toolName === "flow_membrane_status") {
+      const runPaths = this._resolveRunPaths(args.runId, args);
+      const state = loadRunState(runPaths);
       return {
         ok: true,
-        count: workflows.length,
-        workflows: workflows.map((w) => ({
-          id: w.id,
-          triggerMode: w.triggerMode || "auto",
-          steps: Array.isArray(w.steps) ? w.steps.length : 0,
-          scope: w._scope || null,
-          description: w.description || "",
-        })),
+        runId: state.runId,
+        status: state.status,
+        subPhase: state.subPhase,
+        anchorContract: state.anchorContract,
+        tokens: state.tokens,
+        entropyBudget: state.entropyBudget,
+        writePollutedVendors: state.writePollutedVendors,
+        verification: state.verification,
+        worktreeAnchors: state.worktreeAnchors,
+        rulingSuspension: state.rulingSuspension,
+        amendments: state.amendments,
       };
     }
 
-    if (toolName === "flow_save_action") {
-      const workspaceDir = this._resolveWorkspaceDir(args);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      const check = validateAction(args.action);
-      if (!check.valid) {
-        return { ok: false, valid: false, errors: check.errors };
-      }
-      const saved = registry.saveAction(args.action, {
-        scope: args.scope || "user",
-        overwrite: args.overwrite === true,
+    if (toolName === "flow_tool_invoke") {
+      const runPaths = this._resolveRunPaths(args.runId, args);
+      const worktreeManager = new WorktreeAnchorManager({ runPaths });
+      const membrane = new CapabilityMembrane({
+        runPaths,
+        toolExecutor: this.toolExecutor,
+        dispatchAdapter: this.dispatchAdapter,
+        worktreeManager,
       });
-      return { ok: true, ...saved };
+      return membrane.invokeManagedTool(args);
     }
 
-    if (toolName === "flow_save_workflow") {
-      const workspaceDir = this._resolveWorkspaceDir(args);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      const check = validateWorkflow(args.workflow, registry);
-      if (!check.valid) {
-        return { ok: false, valid: false, errors: check.errors };
-      }
-      const saved = registry.saveWorkflow(args.workflow, {
-        scope: args.scope || "user",
-        overwrite: args.overwrite === true,
+    if (toolName === "flow_dispatch_subtask") {
+      const runPaths = this._resolveRunPaths(args.runId, args);
+      const membrane = new CapabilityMembrane({
+        runPaths,
+        dispatchAdapter: this.dispatchAdapter,
       });
-      return { ok: true, ...saved };
+      return membrane.dispatchAutonomousSubtask(args);
     }
 
-    if (toolName === "flow_validate") {
-      const workspaceDir = this._resolveWorkspaceDir(args);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      if (args.action) {
-        const res = validateAction(args.action);
-        return { ok: res.valid, kind: "action", ...res };
-      }
-      if (args.workflow !== undefined) {
-        const wf =
-          typeof args.workflow === "string"
-            ? registry.getWorkflow(args.workflow)
-            : args.workflow;
-        if (!wf) {
-          return {
-            ok: false,
-            valid: false,
-            kind: "workflow",
-            errors: [`Workflow '${args.workflow}' not found in registry.`],
-            topoOrder: [],
-          };
-        }
-        const res = validateWorkflow(wf, registry, {
-          maxCompositeDepth: args.maxCompositeDepth ?? 5,
+    if (toolName === "flow_verify_gate") {
+      const runPaths = this._resolveRunPaths(args.runId, args);
+      const worktreeManager = new WorktreeAnchorManager({ runPaths });
+      const membrane = new CapabilityMembrane({
+        runPaths,
+        toolExecutor: this.toolExecutor,
+        dispatchAdapter: this.dispatchAdapter,
+        worktreeManager,
+      });
+      const criticHub = new RulingCriticHub({
+        runPaths,
+        dispatchAdapter: this.dispatchAdapter,
+        worktreeManager,
+        causalLedger: new CausalLedgerService({ runPaths }),
+      });
+      const scheduler = new HeterogeneousScheduler({
+        runPaths,
+        dispatchAdapter: this.dispatchAdapter,
+        worktreeManager,
+        membrane,
+        criticHub,
+      });
+      return scheduler.runBlindVerification(args);
+    }
+
+    if (toolName === "flow_escalate_conflict") {
+      const runPaths = this._resolveRunPaths(args.runId, args);
+      const worktreeManager = new WorktreeAnchorManager({ runPaths });
+      const hub = new RulingCriticHub({
+        runPaths,
+        dispatchAdapter: this.dispatchAdapter,
+        worktreeManager,
+        causalLedger: new CausalLedgerService({ runPaths }),
+      });
+      return hub.evaluateEscalationRequest(args);
+    }
+
+    if (toolName === "flow_inject_ruling") {
+      const runPaths = this._resolveRunPaths(args.runId, args);
+      const worktreeManager = new WorktreeAnchorManager({ runPaths });
+      const hub = new RulingCriticHub({
+        runPaths,
+        dispatchAdapter: this.dispatchAdapter,
+        worktreeManager,
+        causalLedger: new CausalLedgerService({ runPaths }),
+      });
+      return hub.applyMasterRuling(args);
+    }
+
+    if (toolName === "flow_audit_ledger") {
+      const runPaths = this._resolveRunPaths(args.runId, args);
+      const mode = args.mode || "spine";
+      if (mode === "integrity") return auditLedgerIntegrity(runPaths);
+      if (mode === "drawers") return openTargetedDrawers(runPaths, args.evidenceIds || []);
+      if (mode === "critic") {
+        const hub = new RulingCriticHub({
+          runPaths,
+          dispatchAdapter: this.dispatchAdapter,
+          causalLedger: new CausalLedgerService({ runPaths }),
         });
-        return { ok: res.valid, kind: "workflow", ...res };
+        return hub.generateNeutralCriticReport({});
       }
-      const err = new Error("Tool 'flow_validate' requires either 'workflow' or 'action'.");
-      err.rpcCode = -32602;
-      throw err;
-    }
-
-    if (toolName === "flow_test") {
-      const workspaceDir = this._resolveWorkspaceDir(args);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      return await runMockWorkflow(args.workflow, {
-        registry,
-        params: args.params || {},
-        mocks: args.mocks || {},
-        resumeSignals: Array.isArray(args.resumeSignals) ? args.resumeSignals : [],
-        policyResolver: this.policyResolver,
+      return readSpine(runPaths, {
+        fromSeq: args.fromSeq ?? 1,
+        toSeq: args.toSeq ?? Infinity,
+        types: args.types || null,
       });
     }
 
-    if (toolName === "flow_run") {
-      const runsDir = this._resolveRunsDir(args);
-      const workspaceDir = this._resolveWorkspaceDir(args);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      const engine = this._createEngine({
-        registry,
-        runsDir,
-        workspaceDir,
-        homeDir,
-        allowExternalStateDir: args.allowExternalStateDir,
-      });
-      const effectiveRunId =
-        typeof args.runId === "string" && args.runId.trim()
-          ? args.runId.trim()
-          : `run_${crypto.randomBytes(6).toString("hex")}`;
-      progress?.setMessage(`flow_run runId=${effectiveRunId} workflow=${args.workflowId}`);
-      const res = await engine.run(args.workflowId, {
-        runId: effectiveRunId,
-        params: args.params || {},
-        harness: args.harness || "mcp",
-        manualConfirm: args.manualConfirm === true,
-        maxCompositeDepth: args.maxCompositeDepth ?? 5,
-        abortSignal: signal,
-        onProgress: progress
-          ? (info) => {
-              const msg = info?.message || `flow_run runId=${effectiveRunId} step=${info?.stepId || info?.phase || "running"}`;
-              progress.emit(msg);
-            }
-          : null,
-      });
-      return {
-        ok: res.status === "completed" || res.status === "suspended",
-        ...res,
-      };
-    }
-
-    if (toolName === "flow_submit") {
-      const runsDir = this._resolveRunsDir(args);
-      const workspaceDir = this._resolveWorkspaceDir(args);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      const engine = this._createEngine({
-        registry,
-        runsDir,
-        workspaceDir,
-        homeDir,
-        allowExternalStateDir: args.allowExternalStateDir,
-      });
-      return engine.submit(args.workflowId, {
-        runId: args.runId,
-        params: args.params || {},
-        harness: args.harness || "mcp",
-        manualConfirm: args.manualConfirm === true,
-        maxCompositeDepth: args.maxCompositeDepth ?? 5,
-      });
-    }
-
-    if (toolName === "flow_resume") {
-      const runsDir = this._resolveRunsDir(args);
-      const meta = this._peekRunMeta(runsDir, args.runId);
-      const workspaceDir = this._resolveWorkspaceDir(args, meta?.workspaceDir || null);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      const engine = this._createEngine({
-        registry,
-        runsDir,
-        workspaceDir,
-        homeDir,
-        allowExternalStateDir: args.allowExternalStateDir,
-      });
-      progress?.setMessage(`flow_resume runId=${args.runId}`);
-      const res = await engine.resume(args.runId, {
-        signal: args.signal,
-        harness: args.harness || "mcp",
-        paramsOverride: args.paramsOverride || null,
-        abortSignal: signal,
-        onProgress: progress
-          ? (info) => {
-              const msg = info?.message || `flow_resume runId=${args.runId} step=${info?.stepId || info?.phase || "running"}`;
-              progress.emit(msg);
-            }
-          : null,
-      });
-      return {
-        ok: res.status === "completed" || res.status === "suspended",
-        ...res,
-      };
-    }
-
-    if (toolName === "flow_status") {
-      const runsDir = this._resolveRunsDir(args);
-      const meta = this._peekRunMeta(runsDir, args.runId);
-      const workspaceDir = this._resolveWorkspaceDir(args, meta?.workspaceDir || null);
-      const registry = this._createRegistry({ workspaceDir, homeDir });
-      const engine = this._createEngine({
-        registry,
-        runsDir,
-        workspaceDir,
-        homeDir,
-        allowExternalStateDir: args.allowExternalStateDir,
-      });
-      const status = engine.getRunStatus(args.runId, {
-        tail: args.tail ?? 30,
-        artifactKey: args.artifactKey || null,
-      });
-      return {
-        ok: status.exists,
-        ...status,
-      };
-    }
-
-    if (toolName === "flow_invoke_tool") {
-      progress?.setMessage(`flow_invoke_tool action=${args.actionId}`);
-      const runsDir = this.runsDir;
-      if (typeof args.runsDir === "string" && args.runsDir.trim()) {
-        if (normKey(path.resolve(args.runsDir)) !== normKey(path.resolve(runsDir))) {
-          return {
-            ok: false,
-            code: "LEASE_SCOPE_MISMATCH",
-            error: "Caller runsDir override is not permitted on flow_invoke_tool.",
-            actionId: args.actionId,
-          };
-        }
-      }
-      const leaseManager = this._getLeaseManager(runsDir);
-      const leaseCheck = leaseManager.verifyAndConsumeLease(args.leaseToken, args.actionId);
-
-      if (!leaseCheck.ok) {
-        return {
-          ok: false,
-          code: leaseCheck.code,
-          error: leaseCheck.error,
-          actionId: args.actionId,
-          leaseId: leaseCheck.leaseId ?? null,
-        };
-      }
-
-      const { lease, callsRemaining } = leaseCheck;
-      const runDir = path.resolve(path.join(runsDir, lease.runId));
-      if (!isPathInsideRoot(runDir, runsDir)) {
-        return {
-          ok: false,
-          code: "UNTRUSTED_STATE_DIR",
-          error: `Run directory escapes runsDir for runId '${lease.runId}'.`,
-          actionId: args.actionId,
-        };
-      }
-
-      const meta = readRunMeta(runDir);
-      const boundWs = lease.workspaceDir || meta?.workspaceDir || null;
-
-      if (typeof args.homeDir === "string" && args.homeDir.trim()) {
-        if (normKey(path.resolve(args.homeDir)) !== normKey(path.resolve(this.homeDir))) {
-          appendRunEvent(runDir, {
-            type: "gateway.denied",
-            stepId: lease.stepId,
-            leaseId: lease.leaseId,
-            actionId: args.actionId,
-            code: "LEASE_SCOPE_MISMATCH",
-            reason: "Caller homeDir override does not match server homeDir.",
-            callsRemaining,
-          });
-          return {
-            ok: false,
-            code: "LEASE_SCOPE_MISMATCH",
-            error: "Caller homeDir override is not permitted on flow_invoke_tool.",
-            actionId: args.actionId,
-            leaseId: lease.leaseId,
-            callsRemaining,
-          };
-        }
-      }
-
-      if (boundWs) {
-        if (
-          typeof args.workspaceDir === "string" &&
-          args.workspaceDir.trim() &&
-          normKey(path.resolve(args.workspaceDir)) !== normKey(path.resolve(boundWs))
-        ) {
-          appendRunEvent(runDir, {
-            type: "gateway.denied",
-            stepId: lease.stepId,
-            leaseId: lease.leaseId,
-            actionId: args.actionId,
-            code: "LEASE_WORKSPACE_MISMATCH",
-            reason: "Caller workspaceDir does not match lease-bound workspaceDir.",
-            callsRemaining,
-          });
-          return {
-            ok: false,
-            code: "LEASE_WORKSPACE_MISMATCH",
-            error: "Caller workspaceDir does not match lease-bound workspaceDir.",
-            actionId: args.actionId,
-            leaseId: lease.leaseId,
-            callsRemaining,
-          };
-        }
-      }
-
-      const workspaceDir = boundWs
-        ? path.resolve(boundWs)
-        : this._resolveWorkspaceDir(args);
-      const effectiveHomeDir = this.homeDir;
-      const registry = this._createRegistry({ workspaceDir, homeDir: effectiveHomeDir });
-      const action = registry.getAction(args.actionId);
-
-      if (!action) {
-        return {
-          ok: false,
-          code: "ACTION_NOT_FOUND",
-          error: `Action '${args.actionId}' not found in registry.`,
-          actionId: args.actionId,
-          callsRemaining,
-        };
-      }
-
-      // Verify action definition digest pinned at mintLease time (#15)
-      const expectedDigest =
-        lease.actionDigests && typeof lease.actionDigests === "object"
-          ? lease.actionDigests[action.id]
-          : null;
-      if (expectedDigest) {
-        const srvCfg =
-          action.transport === "mcp"
-            ? action.server && typeof action.server === "object"
-              ? action.server
-              : action.serverRef && typeof registry.getMcpServerConfig === "function"
-                ? registry.getMcpServerConfig(action.serverRef)
-                : null
-            : null;
-        const actualDigest = computeActionDigest(action, srvCfg, { workspaceDir });
-        if (actualDigest !== expectedDigest) {
-          appendRunEvent(runDir, {
-            type: "gateway.denied",
-            stepId: lease.stepId,
-            leaseId: lease.leaseId,
-            actionId: action.id,
-            code: "LEASE_ACTION_TAMPERED",
-            reason: "Action definition changed after lease was minted.",
-            callsRemaining,
-          });
-          return {
-            ok: false,
-            code: "LEASE_ACTION_TAMPERED",
-            error: `Action '${action.id}' definition changed after lease '${lease.leaseId}' was minted.`,
-            actionId: action.id,
-            callsRemaining,
-          };
-        }
-      }
-
-      const engine = this._createEngine({
-        registry,
-        runsDir,
-        workspaceDir,
-        homeDir: effectiveHomeDir,
-        allowExternalStateDir: this.allowExternalStateDir,
-      });
-
-      const blackboard = new ArtifactBlackboard(runDir);
-      const events = loadRunEvents(runDir);
-      const replay = replayRunState(events);
-      const inheritedLeasePolicies = Array.isArray(lease.policies) ? lease.policies : [];
-      const actionPolicies = Array.isArray(action.policies) ? action.policies : [];
-      const gatewayPolicies = [
-        ...new Set([...inheritedLeasePolicies, ...actionPolicies]),
-      ];
-      // Only action-attached policies and inherited read-only guards attach directly to gatewayStep;
-      // workflow/outer-step provenance & review gates must not prematurely deny the gateway call itself.
-      const gatewayStepAttachedPolicies = [
-        ...new Set([
-          ...actionPolicies,
-          ...inheritedLeasePolicies.filter(
-            (p) => typeof p === "string" && (p === "read-only-guard" || p.startsWith("read-only-guard:"))
-          ),
-        ]),
-      ];
-      const gatewayStep = {
-        id: lease.stepId,
-        uses: action.id,
-        policies: gatewayStepAttachedPolicies,
-      };
-
-      // Run action-level and inherited beforeStep policies if configured
-      if (gatewayPolicies.length > 0 && typeof engine._runPolicies === "function") {
-        const beforeVerdict = await engine._runPolicies("beforeStep", gatewayPolicies, {
-          workflow: meta ? { id: meta.workflowId } : { id: "gateway" },
-          step: gatewayStep,
-          action,
-          input: args.input || {},
-          runId: lease.runId,
-          params: meta?.params || {},
-          harness: "gateway",
-          workspaceDir,
-          blackboard,
-          receipts: replay.receipts,
-          events,
-          registry,
-          engine,
-          signal: undefined,
-        });
-        if (beforeVerdict && beforeVerdict.allow === false) {
-          appendRunEvent(runDir, {
-            type: "gateway.denied",
-            stepId: lease.stepId,
-            leaseId: lease.leaseId,
-            actionId: action.id,
-            code: beforeVerdict.code || "POLICY_DENIED",
-            reason: beforeVerdict.reason || "Policy denied gateway invocation.",
-            callsRemaining,
-          });
-          return {
-            ok: false,
-            code: beforeVerdict.code || "POLICY_DENIED",
-            error: beforeVerdict.reason || "Policy denied gateway invocation.",
-            actionId: action.id,
-            callsRemaining,
-          };
-        }
-      }
-
-      const execRes = await engine.execAction(action, args.input || {}, {
-        runId: lease.runId,
-        runDir,
-        stepId: `gateway.${lease.stepId}.${action.id}`,
-        blackboard,
-        receipts: replay.receipts,
-        policies: gatewayPolicies,
-        workflow: meta ? { id: meta.workflowId } : { id: "gateway" },
-        params: meta?.params || {},
-        harness: "gateway",
-        events,
-        signal,
-        lease: null,
-      });
-
-      const gwReceiptKey = execRes.receipt?.stepId || `gateway.${lease.stepId}.${action.id}`;
-      const afterReceipts = execRes.receipt
-        ? {
-            ...replay.receipts,
-            [gwReceiptKey]: {
-              ...execRes.receipt,
-              viaGateway: true,
-              parentStepId: lease.stepId,
-              leaseId: lease.leaseId,
-            },
-          }
-        : replay.receipts;
-
-      if (gatewayPolicies.length > 0 && typeof engine._runPolicies === "function") {
-        const afterVerdict = await engine._runPolicies("afterStep", gatewayPolicies, {
-          workflow: meta ? { id: meta.workflowId } : { id: "gateway" },
-          step: gatewayStep,
-          action,
-          input: args.input || {},
-          res: execRes,
-          receipt: execRes.receipt,
-          runId: lease.runId,
-          params: meta?.params || {},
-          harness: "gateway",
-          workspaceDir,
-          blackboard,
-          receipts: afterReceipts,
-          events,
-          registry,
-          engine,
-          signal: undefined,
-        });
-        if (afterVerdict && afterVerdict.allow === false) {
-          const code = afterVerdict.code || "POLICY_DENIED";
-          const reason = afterVerdict.reason || "Policy denied gateway result.";
-          appendRunEvent(runDir, {
-            type: "gateway.denied",
-            stepId: lease.stepId,
-            leaseId: lease.leaseId,
-            actionId: action.id,
-            code,
-            reason,
-            receipt: execRes.receipt,
-            callsRemaining,
-          });
-          return {
-            ok: false,
-            code,
-            error: reason,
-            actionId: action.id,
-            output: execRes.output,
-            receipt: execRes.receipt,
-            callsRemaining,
-          };
-        }
-      }
-
-      appendRunEvent(runDir, {
-        type: "gateway.invoke",
-        stepId: lease.stepId,
-        leaseId: lease.leaseId,
-        actionId: action.id,
-        ok: Boolean(execRes.ok),
-        outcome: execRes.receipt?.outcome || (execRes.ok ? "pass" : "fail"),
-        violation: execRes.receipt?.violation ?? null,
-        receipt: execRes.receipt,
-        callsRemaining,
-      });
-
-      return {
-        ok: Boolean(execRes.ok),
-        actionId: action.id,
-        output: execRes.output,
-        receipt: execRes.receipt,
-        callsRemaining,
-        ...(execRes.receipt?.violation ? { code: execRes.receipt.violation } : {}),
-        ...(execRes.receipt?.error ? { error: execRes.receipt.error } : {}),
-      };
-    }
-
-    const err = new Error(`Unknown tool: ${toolName}`);
+    const err = new Error(`Unhandled tool: ${toolName}`);
     err.rpcCode = -32601;
     throw err;
   }
 
-  async handleMessage(msg, { notify = null } = {}) {
-    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+  async handleJsonRpcMessage(msg) {
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
       return {
         jsonrpc: "2.0",
         id: msg?.id ?? null,
@@ -1066,226 +444,121 @@ export class AgentFlowMcpServer {
       };
     }
 
-    const { id, method, params = {} } = msg;
-    const isNotification = id === undefined || id === null;
+    const { id, method, params } = msg;
+    const isNotification = id === undefined;
 
-    if (method === "notifications/initialized") {
-      return null;
-    }
-
-    if (method === "notifications/cancelled") {
-      const reqId = params?.requestId;
-      if (reqId !== undefined && reqId !== null) {
-        const ctrl = this.activeRequests.get(reqId);
-        if (ctrl) {
-          ctrl.abort(new Error(params?.reason || "Cancelled by client"));
-          this.activeRequests.delete(reqId);
-        }
-      }
-      return null;
-    }
-
-    if (method === "initialize") {
-      this.initialized = true;
-      return isNotification
-        ? null
-        : {
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocolVersion: params?.protocolVersion || MCP_PROTOCOL_VERSION,
-              capabilities: { tools: { listChanged: false } },
-              serverInfo: SERVER_INFO,
-            },
-          };
-    }
-
-    if (method === "ping") {
-      return isNotification ? null : { jsonrpc: "2.0", id, result: {} };
-    }
-
-    if (method === "tools/list") {
-      return isNotification
-        ? null
-        : {
-            jsonrpc: "2.0",
-            id,
-            result: { tools: TOOL_DEFINITIONS },
-          };
-    }
-
-    if (method === "tools/call") {
-      if (isNotification) return null;
-      const toolName = params?.name;
-      const toolArgs = params?.arguments;
-      try {
-        validateToolArgs(toolName, toolArgs);
-      } catch (validationErr) {
+    try {
+      if (method === "initialize") {
+        this.initialized = true;
         return {
           jsonrpc: "2.0",
           id,
-          error: {
-            code: validationErr.rpcCode || -32602,
-            message: validationErr.message || String(validationErr),
+          result: {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: { tools: {} },
+            serverInfo: SERVER_INFO,
           },
         };
       }
-
-      const controller = new AbortController();
-      this.activeRequests.set(id, controller);
-      const progressToken = params?._meta?.progressToken;
-      const progress = PROGRESS_TRACKED_TOOLS.has(toolName)
-        ? createProgressReporter(progressToken, notify, {
-            intervalMs: this.progressIntervalMs,
-            initialMessage: toolName,
-          })
-        : null;
-      let payload;
-      let isError = false;
-      try {
-        payload = await this.invokeTool(toolName, toolArgs || {}, {
-          signal: controller.signal,
-          progress,
-        });
-        isError = Boolean(payload && payload.ok === false);
-      } catch (toolErr) {
-        isError = true;
-        payload = {
-          ok: false,
-          code: toolErr?.code || "TOOL_EXECUTION_ERROR",
-          error: toolErr?.message || String(toolErr),
-        };
-      } finally {
-        progress?.stop();
-        this.activeRequests.delete(id);
+      if (method === "notifications/initialized" || method === "notifications/cancelled") {
+        return null;
       }
-
+      if (method === "ping") {
+        return { jsonrpc: "2.0", id, result: {} };
+      }
+      if (method === "tools/list") {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: { tools: TOOL_DEFINITIONS },
+        };
+      }
+      if (method === "tools/call") {
+        const toolName = params?.name;
+        const toolArgs = params?.arguments || {};
+        const data = await this.invokeTool(toolName, toolArgs);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+            isError: data?.ok === false,
+          },
+        };
+      }
+      if (isNotification) return null;
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      };
+    } catch (err) {
+      if (isNotification) return null;
+      if (typeof err?.rpcCode === "number") {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: err.rpcCode, message: err.message },
+        };
+      }
       return {
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: JSON.stringify(payload) }],
-          structuredContent: payload,
-          isError,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                { ok: false, code: err?.code || "INTERNAL_ERROR", error: err?.message || String(err) },
+                null,
+                2
+              ),
+            },
+          ],
+          isError: true,
         },
       };
     }
-
-    if (isNotification) return null;
-    return {
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` },
-    };
   }
-
-  async shutdown() {
-    for (const [, ctrl] of this.activeRequests) {
-      try {
-        ctrl.abort(new Error("MCP server shutting down"));
-      } catch {}
-    }
-    this.activeRequests.clear();
-  }
-}
-
-function parseServerCliFlags(argv = []) {
-  const flags = {};
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (!a.startsWith("--")) continue;
-    const eq = a.indexOf("=");
-    if (eq > 0) {
-      flags[a.slice(2, eq)] = a.slice(eq + 1);
-    } else {
-      const k = a.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
-        flags[k] = next;
-        i++;
-      } else {
-        flags[k] = true;
-      }
-    }
-  }
-  return flags;
 }
 
 export function startStdioServer(opts = {}) {
   const server = new AgentFlowMcpServer(opts);
-  const writeFrame = (obj) => {
-    if (!obj) return;
-    process.stdout.write(`${JSON.stringify(obj)}\n`);
-  };
-
-  let shuttingDown = false;
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const inFlight = new Set();
 
-  const rl = readline.createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity,
-  });
-
-  const doShutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    try {
-      rl.close();
-    } catch {}
-    await server.shutdown();
-    if (inFlight.size > 0) {
-      await Promise.race([
-        Promise.allSettled([...inFlight]),
-        new Promise((resolve) => {
-          const t = setTimeout(resolve, 2000);
-          t.unref?.();
-        }),
-      ]);
-    }
-    process.exit(0);
+  // 防退化因果说明: process.stdout 严禁输出任何非 JSON-RPC 2.0 帧文本，否则将直接破坏宿主 MCP 客户端协议解析。
+  const writeFrame = (frame) => {
+    if (!frame) return;
+    process.stdout.write(`${JSON.stringify(frame)}\n`);
   };
 
-  // Non-blocking concurrent dispatch so slow runs never stall ping/flow_status/flow_invoke_tool
   rl.on("line", (line) => {
-    if (shuttingDown) return;
     const trimmed = line.trim();
     if (!trimmed) return;
-    const p = (async () => {
-      let msg;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch {
-        writeFrame({
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: "Parse error" },
-        });
-        return;
-      }
-      try {
-        const resp = await server.handleMessage(msg, { notify: writeFrame });
-        if (resp) writeFrame(resp);
-      } catch (err) {
-        if (msg?.id !== undefined && msg?.id !== null) {
-          writeFrame({
-            jsonrpc: "2.0",
-            id: msg.id,
-            error: { code: err?.rpcCode || -32603, message: err?.message || String(err) },
-          });
-        }
-      }
-    })();
-    inFlight.add(p);
-    p.finally(() => inFlight.delete(p));
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      writeFrame({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      });
+      return;
+    }
+    const task = server
+      .handleJsonRpcMessage(parsed)
+      .then(writeFrame)
+      .catch(() => {})
+      .finally(() => inFlight.delete(task));
+    inFlight.add(task);
   });
 
-  rl.on("close", () => void doShutdown());
-  process.on("SIGINT", () => void doShutdown());
-  process.on("SIGTERM", () => void doShutdown());
   return server;
 }
 
-export function isDirectEntrypoint() {
+function isDirectEntrypoint() {
   if (!process.argv[1]) return false;
   const a = path.resolve(process.argv[1]);
   const b = path.resolve(fileURLToPath(import.meta.url));
@@ -1293,11 +566,5 @@ export function isDirectEntrypoint() {
 }
 
 if (isDirectEntrypoint()) {
-  const flags = parseServerCliFlags(process.argv.slice(2));
-  startStdioServer({
-    defaultWorkspaceDir: typeof flags.workspace === "string" ? flags.workspace : null,
-    runsDir: typeof flags["runs-dir"] === "string" ? flags["runs-dir"] : null,
-    homeDir: typeof flags.home === "string" ? flags.home : os.homedir(),
-    allowExternalStateDir: flags["allow-external-state-dir"] === true,
-  });
+  startStdioServer();
 }

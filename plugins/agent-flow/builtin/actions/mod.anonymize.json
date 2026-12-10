@@ -1,8 +1,0 @@
-{
-  "id": "mod.anonymize",
-  "transport": "module",
-  "sideEffect": "read-only",
-  "cacheable": true,
-  "entry": "./mod.anonymize.mjs",
-  "description": "Blind-anonymize multi-model proposals on the blackboard into Proposal A/B/C labels plus provenance mapping"
-}
