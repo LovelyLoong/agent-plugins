@@ -1,78 +1,178 @@
-# agent-flow (`agent-flow-mcp`)
+# agent-flow v2 (`agent-flow-mcp`)
 
-Zero-dependency durable workflow orchestration and cross-harness handoff fabric for AI coding agents (**Claude Code**, **Codex CLI**, **Antigravity**, and **Gemini CLI**).
+**Capability Membrane & Lightweight Worktree Control Plane** (`v2.0.0`) — a zero-dependency control plane for long-tail, non-standard complex engineering runs across **Claude Code**, **Codex CLI**, **Antigravity**, and **Gemini CLI**.
 
-Author declarative workflow recipes combining heterogeneous LLM agents, local CLIs, third-party stdio MCP servers, HTTP APIs, ESM modules, and nested sub-workflows; validate and dry-run test at **0 token cost** (`--mock`); and suspend/resume across harnesses via bounded `<= 2KB` `HandoffCapsule v1` payloads with **100% CAS skip-on-resume** and evidence-only policy gates.
+Built strictly on Node.js `>= 20` built-ins (`dependencies: {}`), Agent Flow v2 unites a **Stateful Capability Token Membrane**, **on-demand lightweight Git worktree anchors**, **heterogeneous blind verification with 2-strike forced re-brain & parallel racing**, an **immutable Two-Layer Causal Evidence Ledger**, and a **3-Stage Anti-Interruption Funnel with indefinite zero-compute Master rulings** — with **100% zero reverse dependencies** on `agent-dispatch` or `unity-pool`.
+
+- **Supreme Architecture Constitution**: [ARCHITECTURE.md](./ARCHITECTURE.md)
+- **Locked Module & Error Contracts**: [CONTRACTS.md](./CONTRACTS.md)
 
 ---
 
-## Architecture Overview
+## Four-Control / Four-Non-Goal Boundaries
+
+| Control Plane **Controls** (4 Controls) | Control Plane **NEVER Touches** (4 Non-Goals) |
+|---|---|
+| 1. **Minimalist Anchor Compilation**: Extract 2–5 high-leverage rigid capability locks + minimum semantic assertions before launch | 1. **Host Micro-Orchestration**: Open autonomous zones stay 100% under the host agent's continuous cognition & native parallelism |
+| 2. **Bus-Level Stateful Capability Gating**: Physically block out-of-order tools/completion gates, punish empty-lock gaming (-50% entropy), and auto-revoke tampered tokens | 2. **Custom OS Virtualization / Heavy Sandbox Pools**: Uses only thin on-demand Git worktrees, degrading smoothly outside Git |
+| 3. **High-Leverage Worktrees & Heterogeneous Scheduling**: Cleanroom milestones, read-only blind reviews, 2-strike forced re-brain, dual-worktree parallel race, and full-chain write-polluted vendor exclusion | 3. **Upfront Microscopic File-Edit Allowlists**: Enforces only explicit Master-declared `forbiddenZones` |
+| 4. **Two-Layer Causal Ledger & Anti-Interruption Governance**: Hash-chained Layer 1 Spine + SHA-256 Layer 2 Drawers, 3-stage escalation funnel + clean refutation probe, zero-code Master Ruling Cards, and Two-Phase Spine-First Neutral Critic | 4. **Unverified Routine Failure Escalations**: Routine compile, test, config, tool, or sub-path failures are absorbed internally without disturbing the Master |
+
+---
+
+## Architecture & Directory Layout
 
 ```text
 plugins/agent-flow/
-├── cli.mjs                  # Structured JSON CLI (`agent-flow`)
-├── mcp-server.mjs           # 11-tool stdio JSON-RPC 2.0 MCP server (`agent-flow-mcp`)
-├── core/                    # Registry, validator, DAG/loop/suspend engine, blackboard, event log, CAS, HandoffCapsule v1, mock-runner
-├── transports/              # 6 open-ended protocol-family adapters: cli, mcp, http, agent, module, composite
-├── gateway/                 # Scoped Capability Gateway (`LeaseManager` for step-scoped `allowedTools` leases)
-├── policies/                # 6 built-in evidence-only policy interceptors
-├── schemas/                 # JSON Schemas (`action`, `workflow`, `handoff-capsule`)
-├── builtin/                 # Built-in actions (`agent.call`, `mod.anonymize`, etc.) and 3 starter workflow templates
-├── skills/agent-flow/       # Agent authoring & handoff skill (`SKILL.md`)
-└── tests/                   # 6-suite automated test runner
+├── ARCHITECTURE.md                  # Supreme v2 architecture constitution
+├── CONTRACTS.md                     # Locked Wave 1–3 module signatures, state table & error codes
+├── plugin.json                      # Plugin manifest (v2.0.0)
+├── cli.mjs                          # Structured JSON CLI (`agent-flow`, 11 subcommands)
+├── mcp-server.mjs                   # Stdio JSON-RPC 2.0 MCP server (`agent-flow-mcp`, 9 locked tools)
+├── core/
+│   ├── paths.mjs                    # Out-of-repo external state resolution & linked worktree isolation
+│   ├── dispatch-adapter.mjs         # Single unidirectional bridge to agent-dispatch & unity-pool receipts
+│   ├── state-machine.mjs            # Global 5-state lifecycle + atomic Stateful Capability Token Ledger
+│   └── ledger-store.mjs             # Layer 1 hash-chained Spine + Layer 2 write-once SHA-256 Drawers
+├── membrane/
+│   ├── anchor-compiler.mjs          # Subsystem 1: Minimalist 2–5 rigid lock compiler & semantic assertions
+│   └── capability-membrane.mjs      # Subsystem 2: Stateful bus gatekeeper + Pre-Mortem Breaker #1
+├── worktree/
+│   └── anchor-manager.mjs           # Subsystem 3: Thin on-demand Git worktree anchors + non-Git fallback
+├── scheduler/
+│   └── heterogeneous-scheduler.mjs  # Subsystem 4: Blind verification, 2-strike re-brain & parallel race (Breaker #2)
+├── governance/
+│   ├── causal-ledger.mjs            # Subsystem 5a: Anti-recency-bias Spine projection & divergence tracing (Breaker #3a)
+│   └── ruling-critic-hub.mjs        # Subsystem 5b: 3-stage funnel, zero-compute ruling freeze & 2-phase Critic (Breaker #3b)
+├── skills/agent-flow/SKILL.md       # Manual-only v2 agent skill definition
+└── tests/                           # Unit suites + 8 Adversarial Acceptance Redlines + run-all runner
 ```
 
-Key design invariants:
-- **Out-of-repo durable state**: Event logs, content-addressed CAS receipts, and Artifact Blackboard payloads live strictly outside the target Git repository (`$AGENT_FLOW_STATE_DIR`, defaulting to `%LOCALAPPDATA%/agent-flow/runs` on Windows or `$XDG_STATE_HOME/agent-flow/runs` / `~/.local/state/agent-flow/runs` on POSIX), separate from user action/workflow config (`$AGENT_FLOW_HOME`, defaulting to `~/.config/agent-flow/`).
-- **Evidence-only control flow**: Loops, `when` guards, and policy interceptors verify external receipts and `ws-hash/v1` workspace hashes — never trusting model self-reports.
-- **Zero third-party npm dependencies**: Runs directly on Node.js >= 20 built-ins.
+### Five Core Subsystems & Three Pre-Mortem Breakers
+
+1. **Subsystem 1 — Minimalist Rigid Anchor Compiler (`membrane/anchor-compiler.mjs`)**: Compiles natural-language Master intent into **2–5 rigid capability locks** (`tool_order`, `forbidden_zone`, `vendor_assignment`, `exit_metric`) and automatically synthesizes non-weakening minimum semantic assertions.
+2. **Subsystem 2 — Stateful Capability Token Membrane (`membrane/capability-membrane.mjs`, Pre-Mortem Breaker #1)**:
+   - **Breaker #1a (Anti-Empty-Lock Gaming)**: Rejects narrowed/empty tool invocations (`SEMANTIC_ASSERTION_GAMING`), refuses token unlock, and deducts **50% of remaining progress entropy**.
+   - **Breaker #1b (Post-Unlock Out-of-Membrane Overwrite Detection)**: Captures artifact SHA-256 fingerprints on unlock; out-of-membrane file edits automatically revoke the token (`TOKEN_REVOKED_TAMPERING`) or inject high-severity red flags at the top of the verifier dossier.
+3. **Subsystem 3 — On-Demand Lightweight Worktree Anchor Manager (`worktree/anchor-manager.mjs`)**: Intervenes strictly at cleanroom milestones, read-only blind reviews, 2-strike re-brain resets / dual-worktree parallel races, and ruling freezes — gracefully falling back to `single-workspace-fallback` outside Git repositories.
+4. **Subsystem 4 — Heterogeneous Independent Verification & Re-Brain Scheduler (`scheduler/heterogeneous-scheduler.mjs`, Pre-Mortem Breaker #2)**:
+   - Full-chain `writePollutedVendors` avoidance (fail-closed `NO_CLEAN_HETEROGENEOUS_VENDOR` -> `awaiting_ruling`, never self-reviewing).
+   - **Breaker #2a**: 2 consecutive rejections terminate the stuck session, reset from cleanroom anchor, and cold-start a fresh heterogeneous brain with a distilled 1-page defect brief.
+   - **Breaker #2b**: Deep-water dual-worktree heterogeneous parallel race with clean 3rd-vendor blind review, atomic winner adoption, and zero-residue loser cleanup.
+   - **Breaker #2c**: Strict monotonic blocking defect decrease check (`NON_MONOTONIC_DEFECTS` -> immediate hard circuit break to `halted`).
+5. **Subsystem 5 — Immutable Two-Layer Causal Ledger & Ruling/Critic Hub (`governance/causal-ledger.mjs`, `governance/ruling-critic-hub.mjs`, Pre-Mortem Breaker #3)**:
+   - **Breaker #3a (Two-Layer Evidence Isolation)**: Layer 1 `spine.jsonl` holds bounded, hash-chained inflection summaries (raw stdout/stderr/stack keys forbidden: `SPINE_RAW_PAYLOAD_FORBIDDEN`); Layer 2 `drawers/<evidenceId>.json` stores write-once SHA-256 raw tool outputs. Spine projections prioritize earliest hypotheses and inflection anchors so recency bias never hides early root causes.
+   - **Breaker #3b (3-Stage Anti-Interruption Funnel & Two-Phase Spine-First Critic)**:
+     - **Stage 1**: Routine tool/compile/test/config/sub-path failures are absorbed internally (`ROUTINE_FAILURE_STAY_INTERNAL`) with zero probe cost.
+     - **Stage 2**: Explicit `constraint_conflict` / `irreversible_tradeoff` claims dispatch a clean read-only heterogeneous Refutation Probe; false deadlocks are rejected (`FALSE_CONFLICT_REFUTED`) with an entropy budget penalty.
+     - **Stage 3**: Confirmed conflicts freeze the anchor, generate a **zero-code `MasterRulingCard`** (guarded by `validateZeroCodePayload` -> `ZERO_CODE_CONTRACT_VIOLATION`), and enter **`awaiting_ruling`** under **indefinite zero-compute silent freeze** (`timeoutMs: null`, `backgroundPolling: false`). One-sentence Master hot-injection resumes from the frozen anchor while preserving 100% of already-unlocked capability tokens.
+     - **Two-Phase Neutral Critic**: Phase 1 reads ONLY bounded Layer 1 Spine (zero raw logs) to pin the earliest causal divergence and pick bounded `<= 8` targeted Drawers; Phase 2 verifies only those SHA-256 drawers and produces a zero-code root-cause attribution report.
+
+---
+
+## Global 5-State Lifecycle & External State Isolation
+
+```text
+anchoring ──[seal_anchors (2..5 locks)]──► autonomous (orchestrating | tool_verifying | rebraining | refutation_probing)
+                                              │  ▲  │  ▲
+               [request_verification] ◄───────┘  │  │  └────── [inject_ruling_amendment (preserves unlocked tokens)]
+                        │                        │  │
+                        ▼                        │  ▼ [probe_confirmed | no_clean_verifier]
+                    verifying ───────────────────┘  awaiting_ruling (indefinite zero-compute silent freeze)
+                     │     │                               │
+  [verification_passed]   [circuit_break]            [master_terminate]
+         │                     │                           │
+         ▼                     ▼                           ▼
+     delivered               halted ◄──────────────────────┘
+```
+
+Durable state lives **strictly outside** the target workspace, main Git repository, and every linked Git worktree (enforced fail-closed with `UNTRUSTED_STATE_DIR`):
+
+```text
+<stateBaseDir>/                      # $AGENT_FLOW_STATE_DIR > $AGENT_FLOW_HOME/state > OS local app data
+├── runs/<runId>/
+│   ├── state.json                   # Atomic 5-state lifecycle & Stateful Capability Token Ledger
+│   ├── spine.jsonl                  # Layer 1: Hash-chained bounded Causal Inflection Spine
+│   └── drawers/<evidenceId>.json    # Layer 2: Write-once SHA-256 verified Raw Evidence Drawers
+└── worktrees/<runId>/<anchorId>/    # On-demand lightweight detached Git worktrees
+```
+
+Default OS local app data locations:
+- **Windows**: `%LOCALAPPDATA%/agent-flow/state`
+- **POSIX**: `$XDG_STATE_HOME/agent-flow/state` (fallback `~/.local/state/agent-flow/state`)
 
 ---
 
 ## Quickstart
 
-### Install (`agent-flow` only or alongside other plugins)
+### Install & Diagnostics
 
 ```bash
-# Install agent-flow MCP server + skill into detected agent hosts
+# Install agent-flow MCP server + manual-only skill into detected agent hosts
 node ~/.agent-plugins/scripts/install.mjs --plugins agent-flow
 
-# Verify local environment and paths
-node plugins/agent-flow/cli.mjs doctor
+# Verify environment, external state isolation, and dispatch readiness
+node plugins/agent-flow/cli.mjs doctor --workspace /abs/path/to/repo
 ```
 
-### CLI Quickstart
+### CLI Quickstart (11 Subcommands)
 
 ```bash
-# List available actions and workflow recipes (builtin < user < project)
-node plugins/agent-flow/cli.mjs list-actions --workspace /abs/path/to/repo
-node plugins/agent-flow/cli.mjs list-workflows --workspace /abs/path/to/repo
+# 1. Compile a 2-5 rigid lock draft from Master intent & hard constraints
+node plugins/agent-flow/cli.mjs anchor-compile \
+  --workspace /abs/path/to/repo \
+  --intent "Refactor storage codec without modifying kernel module" \
+  --constraints '["Sync baseline before build", "Compile must pass with zero errors"]' \
+  --forbidden-zones '["core/kernel/**"]'
 
-# Static schema, DAG, and input validation
-node plugins/agent-flow/cli.mjs validate wf-multi-plan --workspace /abs/path/to/repo
+# 2. Seal the Master-confirmed contract into external state
+node plugins/agent-flow/cli.mjs anchor-seal \
+  --workspace /abs/path/to/repo \
+  --run flow_demo_01 \
+  --host-vendor anthropic \
+  --contract '<confirmed-contract-json>'
 
-# Zero-token mock test in an isolated temp sandbox (0 external calls, 0 repo writes)
-node plugins/agent-flow/cli.mjs test wf-multi-plan --mock \
-  --params '{"topic":"cache eviction strategy"}' \
-  --signals '[{"decision":"Proposal A"}]'
+# 3. Inspect live capability surface, tokens, entropy budget & polluted vendors
+node plugins/agent-flow/cli.mjs status --run flow_demo_01 --workspace /abs/path/to/repo
 
-# Execute a real durable run (built-in templates require --manual), inspect status, and resume after a suspend gate
-node plugins/agent-flow/cli.mjs run wf-multi-plan --manual --workspace /abs/path/to/repo --params '{"topic":"cache eviction"}'
-node plugins/agent-flow/cli.mjs status --run <runId> --workspace /abs/path/to/repo
-node plugins/agent-flow/cli.mjs resume --run <runId> --signal '{"decision":"Proposal A"}' --workspace /abs/path/to/repo
+# 4. Invoke a gated managed tool through the membrane
+node plugins/agent-flow/cli.mjs invoke --run flow_demo_01 --lock lock_sync --tool repo.sync \
+  --args '{"scope":["src"]}' --workspace /abs/path/to/repo
+
+# 5. Dispatch an unconstrained cross-vendor subtask at t=0
+node plugins/agent-flow/cli.mjs dispatch --run flow_demo_01 \
+  --prompt "Analyze migration edge cases" --isolation read-only --workspace /abs/path/to/repo
+
+# 6. Trigger heterogeneous blind verification at milestone or completion gate
+node plugins/agent-flow/cli.mjs verify --run flow_demo_01 --scope final --workspace /abs/path/to/repo
+
+# 7. Escalate an explicit constraint conflict through the 3-stage anti-interruption funnel
+node plugins/agent-flow/cli.mjs escalate --run flow_demo_01 \
+  --type constraint_conflict \
+  --proposition "Zero-downtime lock conflicts with mandatory schema rewrite" \
+  --workspace /abs/path/to/repo
+
+# 8. Hot-inject a Master ruling amendment (or --action terminate) to resume from frozen anchor
+node plugins/agent-flow/cli.mjs ruling --run flow_demo_01 --ruling-id <rulingId> \
+  --action amend --option opt_1 --directive "Waive legacy lock and proceed" \
+  --waive-locks '["lock_legacy"]' --workspace /abs/path/to/repo
+
+# 9. Audit the Two-Layer Causal Ledger (spine | integrity | drawers | critic)
+node plugins/agent-flow/cli.mjs audit --run flow_demo_01 --mode integrity --workspace /abs/path/to/repo
+node plugins/agent-flow/cli.mjs audit --run flow_demo_01 --mode critic --workspace /abs/path/to/repo
 ```
 
 ### MCP Quickstart (`agent-flow-mcp`)
 
-After installing and starting a new conversation (or refreshing MCP servers), always pass `workspaceDir: "/abs/path/to/repo"` so project overlays (`.agent-flow/`) and workspace hashes target the active repository:
+Always pass `workspaceDir: "/abs/path/to/repo"` on MCP calls:
 
 ```json
 {
-  "tool": "flow_test",
+  "tool": "flow_anchor_compile",
   "arguments": {
-    "workflowId": "wf-multi-plan",
-    "params": { "topic": "cache eviction strategy" },
-    "resumeSignals": [{ "decision": "Proposal A" }],
+    "intent": "Ship serialization upgrade safely with independent blind verification",
+    "constraints": ["Run baseline sync before compile", "Zero compile errors required"],
+    "forbiddenZones": ["core/kernel/**"],
     "workspaceDir": "/abs/path/to/repo"
   }
 }
@@ -80,203 +180,53 @@ After installing and starting a new conversation (or refreshing MCP servers), al
 
 ---
 
-## 11 MCP Tools (`agent-flow-mcp`)
+## Locked Interface Reference
 
-| MCP Tool | CLI Equivalent | Purpose |
+### 9 MCP Tools (`agent-flow-mcp` v2.0.0)
+
+| MCP Tool | CLI Equivalent | Summary |
 |---|---|---|
-| `flow_list_actions` | `list-actions` | List all resolved actions across `builtin < user < project` layers |
-| `flow_list_workflows` | `list-workflows` | List all resolved workflow recipes across all 3 layers |
-| `flow_save_action` | `save-action` | Validate and persist an Action manifest (~12-line JSON) to `user` (default) or `project` scope |
-| `flow_save_workflow` | `save-workflow` | Validate and persist a Workflow recipe to `user` (default) or `project` scope |
-| `flow_validate` | `validate` | Static JSON Schema, DAG cycle/topological sort, composite recursion, and `inputSchema` validation |
-| `flow_test` | `test --mock` | Zero-token sandbox execution in an isolated temp directory (0 external calls, 0 workspace writes) |
-| `flow_run` | `run` | Execute a durable workflow run synchronously (emits MCP `notifications/progress` when `_meta.progressToken` is supplied) |
-| `flow_submit` | `submit` | Launch a non-blocking durable workflow run in a detached background worker and return `runId` immediately |
-| `flow_resume` | `resume` | Cold-start cross-harness resume with only `runId` + `signal` (100% CAS skip on completed steps) |
-| `flow_status` | `status` | Inspect run state, live process liveness (`active`/`stale`/`resumable`), step receipts, blackboard artifact refs/contents, recent events, and `HandoffCapsule v1` |
-| `flow_invoke_tool` | *(Scoped Gateway)* | Invoke an allowlisted workflow action using a step-scoped `leaseToken` issued to an `agent` step |
+| `flow_anchor_compile` | `anchor-compile` | Compile or revise a minimal 2–5 rigid capability lock draft |
+| `flow_anchor_seal` | `anchor-seal` | Validate and seal a confirmed anchor contract into external run state |
+| `flow_membrane_status` | `status` | Inspect 5-state lifecycle, capability tokens, entropy, polluted vendors, anchors, and active suspension |
+| `flow_tool_invoke` | `invoke` | Execute a managed tool through the membrane with prerequisite, semantic, and fingerprint checks |
+| `flow_dispatch_subtask` | `dispatch` | Dispatch open-zone cross-vendor subtasks via `agent-dispatch` with automatic write-pollution tracking |
+| `flow_verify_gate` | `verify` | Run read-only blind verification, 2-strike forced re-brain, and monotonic defect circuit breaking |
+| `flow_escalate_conflict` | `escalate` | Evaluate conflict/tradeoff escalation via the 3-stage anti-interruption funnel & refutation probe |
+| `flow_inject_ruling` | `ruling` | Hot-inject a Master ruling amendment (preserving unlocked tokens) or terminate an `awaiting_ruling` run |
+| `flow_audit_ledger` | `audit` | Inspect Layer 1 Spine, cryptographic ledger integrity, bounded Layer 2 Drawers, or Neutral Critic report |
+
+Additional CLI commands: `help`, `doctor`.
 
 ---
 
-## 6 Open-Ended Protocol-Family Transports
+## Eight Adversarial Acceptance Redlines (`ARCHITECTURE.md` §4.3)
 
-Any external tool or model integrates through one of 6 declarative transports — zero engine changes required. Every action declares `sideEffect` (`"read-only"`, `"workspace-write"`, or `"external-write"`) and may declare `compensate: "<cleanup-action-id>"` for automatic rollback/cleanup on failure.
+Every release is gated against eight adversarial acceptance proofs targeting real LLM failure modes:
 
-### 1. `cli` — Local Binaries & Scripts (`shell: false`, per-arg `{{var}}` interpolation)
-```json
-{
-  "id": "cli.build-tables",
-  "transport": "cli",
-  "sideEffect": "workspace-write",
-  "compensate": "config.cleanup",
-  "command": "${node}",
-  "args": ["./scripts/build-tables.mjs", "--table", "{{table}}"]
-}
-```
-By default, `cli` stdout JSON does not merge into `receipt.meta`. Trusted CLI actions can opt in via `"forwardOutputMeta": true` (or a key allowlist such as `["diffHash", "reviewerVendor", "crossVendor", "blockingIssuesFound"]`) in the Action manifest; transport-owned fields (`exitCode`, `durationMs`, `stderr`, etc.) are never overridden. For high-assurance gates, prefer external tamper-evident receipt stores or `transport: "agent"` with `reviewReceipt: true`.
-
-### 2. `mcp` — Any Stdio JSON-RPC 2.0 MCP Server (`serverRef` or inline `server`)
-Built-in `serverRef`s include `unity-pool-mcp` and `agent-dispatch-mcp`.
-```json
-{
-  "id": "notify.send",
-  "transport": "mcp",
-  "sideEffect": "external-write",
-  "serverRef": "team-notifier-mcp",
-  "tool": "send_message"
-}
-```
-
-### 3. `http` — REST / Webhook Endpoints (secret-safe `${env.VAR}` binding & receipt redaction)
-```json
-{
-  "id": "http.ci-trigger",
-  "transport": "http",
-  "sideEffect": "external-write",
-  "url": "http://127.0.0.1:8080/api/builds",
-  "method": "POST",
-  "headers": { "Authorization": "Bearer ${env.CI_API_TOKEN}" },
-  "expectStatus": [200, 202]
-}
-```
-
-### 4. `agent` — Heterogeneous LLM Calls via `agent-dispatch` (supports `allowedTools`, `reviewReceipt`, `enforceVerdict`)
-```json
-{
-  "id": "agent.call",
-  "transport": "agent",
-  "sideEffect": "read-only",
-  "cacheable": true,
-  "description": "Invoke any heterogeneous model via agent-dispatch in read-only mode"
-}
-```
-Pass `reviewReceipt: true` (on the Action or step `with` for `read-only` calls) to record a guard review receipt and populate `receipt.meta.{diffHash, reviewerVendor, crossVendor, blockingIssuesFound}` for `cross-vendor-blind-review`. Structured verdict enforcement (`enforceVerdict`, enabled by default when `reviewReceipt: true`, or opt-in independently) converts `verdict: "FAIL"` / `blockingIssuesFound: true` / P0-P1 findings into `outcome: "fail"` with `output.errors` and `output.files` for `kind: "loop"` self-healing.
-
-### 5. `module` — Local ESM `.mjs` Transform Escape Hatch
-```json
-{
-  "id": "mod.rank-options",
-  "transport": "module",
-  "sideEffect": "read-only",
-  "entry": "./mod.rank-options.mjs"
-}
-```
-
-### 6. `composite` — Nested Sub-Workflow Composition (with cycle & `maxDepth` protection)
-```json
-{
-  "id": "comp.sub-review",
-  "transport": "composite",
-  "sideEffect": "read-only",
-  "workflow": "wf-multi-plan",
-  "maxDepth": 5
-}
-```
+1. **Out-of-Order Hard Blocking**: Unmet prerequisite locks block downstream tools and the completion gate with zero side effects (`PREREQUISITE_LOCK_UNMET`) while ungated cross-vendor research remains open at t=0.
+2. **Empty-Lock Gaming & Post-Unlock Overwrite Revocation**: Narrowed/empty invocations are denied with a 50% remaining entropy penalty (`SEMANTIC_ASSERTION_GAMING`); out-of-membrane edits to locked artifacts auto-revoke tokens (`TOKEN_REVOKED_TAMPERING`) or inject verifier red flags.
+3. **Concurrent Cross-Stage Execution Without Disk Tearing**: Heavy workspace writes run alongside sibling lightweight worktree exploration with zero cross-contamination.
+4. **Full-Chain Write-Polluted Vendor Exclusion**: Every write-participating vendor is excluded from blind verification, refutation probing, and neutral critique — failing closed (`NO_CLEAN_HETEROGENEOUS_VENDOR` -> `awaiting_ruling`) instead of self-reviewing.
+5. **2-Strike Forced Heterogeneous Re-Brain & Monotonic Convergence Breaker**: Two consecutive rejections terminate the stuck brain, reset from the cleanroom anchor, and cold-start a fresh heterogeneous vendor; non-decreasing post-rebrain blocking defects trip `NON_MONOTONIC_DEFECTS` -> `halted`.
+6. **Deep-Water Dual-Worktree Parallel Race**: Two distinct vendors race in isolated worktrees; the first branch passing objective checks + 3rd-vendor blind review merges atomically and all losing worktrees are removed with zero residue.
+7. **False-Conflict Refutation & True-Conflict Zero-Compute Hot-Injection Resume**: False deadlocks are refuted by a clean read-only probe (`FALSE_CONFLICT_REFUTED` + entropy penalty); confirmed deadlocks emit a zero-code `MasterRulingCard`, freeze indefinitely at zero compute, and resume seamlessly after Master hot-injection without re-running unlocked locks.
+8. **40-Step Root-Cause Isolation Against Recency Bias**: In a 40-step failure chain with an early wrong assumption at Step 6 and a noisy tool crash at Step 40, the Two-Phase Spine-First Neutral Critic reads bounded Layer 1 Spine first, opens targeted Layer 2 Drawers (`<= 8`), and pins `rootCauseStepSeq === 6` in a zero-code report.
 
 ---
 
-## 3-Tier Overlay Registry & Scopes
-
-Actions, workflows, and MCP server references resolve in strict precedence order:
-
-```text
-builtin (plugins/agent-flow/builtin/)
-  < user (~/.config/agent-flow/ or $AGENT_FLOW_HOME)   [DEFAULT save scope — zero repo pollution]
-    < project (<workspaceDir>/.agent-flow/)            [OPT-IN team-shared scope]
-```
-
-- Saving to `scope: "user"` keeps personal tools and recipes reusable across every repository without touching Git working trees.
-- Saving to `scope: "project"` stores definitions in `<workspaceDir>/.agent-flow/` when a team explicitly wants version-controlled recipes.
-- Built-in definitions are immutable; override any built-in `id` by saving the same `id` in `user` or `project` scope.
-
----
-
-## `HandoffCapsule v1` Cross-Harness Handoff
-
-When a workflow hits a `kind: "suspend"` gate, `FlowEngine` persists all blackboard artifacts and event records outside the repository and emits a compact `HandoffCapsule v1` strictly bounded to **`<= 2048` UTF-8 bytes**:
-
-```json
-{
-  "schemaVersion": "handoff-capsule/v1",
-  "runId": "run_2026_example",
-  "workflowId": "wf-multi-plan",
-  "pausedAtStep": "human_decision",
-  "question": "Select a proposal to finalize:",
-  "options": ["Proposal A", "Proposal B", "Proposal C"],
-  "artifacts": [
-    { "key": "synthesis", "uri": "artifact://run_2026_example/synthesis", "summary": "Comparison matrix" }
-  ],
-  "verifiedEvidence": [
-    { "stepId": "synthesize", "actionId": "agent.call", "outcome": "pass", "receiptId": "rcpt_01" }
-  ],
-  "nextCommand": "agent-flow resume --run run_2026_example --signal '{\"decision\":\"Proposal A\"}'"
-}
-```
-
-- **Zero transcript bloat**: Large outputs stay on the Artifact Blackboard and are passed by URI reference.
-- **Cold-start cross-harness resume**: Start a run in Claude Code, suspend at a human decision gate, and resume from Antigravity, Codex CLI, or a plain terminal using only `runId` + `signal`.
-- **100% CAS skip-on-resume**: Completed pre-suspend steps match their content-addressed receipts and never re-execute.
-
----
-
-## Scoped Capability Gateway (`allowedTools` -> `flow_invoke_tool`)
-
-To let an `agent` step run tightly bounded tools without exposing arbitrary shell or host privileges:
-
-1. Declare `allowedTools: ["config.validate", "unity.compile"]` on the `agent` step.
-2. `FlowEngine` mints an ephemeral step-scoped lease token (`fls.<runId>.<hex>`), persists only its SHA-256 digest, verifies calls with `crypto.timingSafeEqual`, and injects the token and allowlist into the step's `systemPrompt`.
-3. The agent calls `flow_invoke_tool({ leaseToken, actionId, input })`. Every invocation is allowlist-checked, call-budget-enforced, logged to the durable event log (`gateway.invoke`), reconciled back into the run's receipts (`gateway.<stepId>.<actionId>`) and step `receipt.meta.gateway` summary (so `require-provenance:<actionId>` recognizes gateway calls while leaving `allowedTools` opt-in by default), and wrapped by `read-only-guard` and `compensate` hooks.
-4. The lease is revoked automatically in `finally` as soon as the step exits.
-
-The dispatched CLI must have `agent-flow-mcp` registered (`scripts/install.mjs` does this) and is granted only `flow_invoke_tool`:
-
-| CLI | How the tool is granted |
-|---|---|
-| Codex CLI | `approval_mode="approve"` for that one tool, plus `env_vars` so the server sees `AGENT_FLOW_HOME` / `AGENT_FLOW_STATE_DIR` |
-| Antigravity | a `--settings` permission allow rule for that one tool |
-| Gemini CLI | not granted yet: its driver ignores the allowlist, so route steps with `allowedTools` to one of the CLIs above |
-| Claude Code | `--allowedTools mcp__agent-flow-mcp__flow_invoke_tool`. Claude Code blocks every MCP call in `plan` mode, so a read-only step that holds a lease runs in `dontAsk` mode instead: read-only tools and the granted tool work, and anything that would need a permission prompt is denied. Because `dontAsk` still honors settings allow rules, `Edit`, `Write` and `NotebookEdit` are also passed as `--disallowedTools`; a shell command runs only if it is read-only or pre-approved by settings, and the built-in read-only workspace check still fails the step if anything changed. MCP servers inherit the environment, so no env forwarding is needed. |
-
----
-
-## 6 Built-In Evidence-Only Policies & `compensate` Hooks
-
-Attach policies at workflow scope (`workflow.policies[]`), step scope (`step.policies[]`), or—for `kind: "loop"` steps—separately per phase via `step.checkPolicies[]` and `step.fixPolicies[]` (e.g. attach `read-only-guard` or `require-provenance:<id>` to `checkUses` without blocking writes in `fixUses`):
-
-| Policy Spec | Enforcement | Denial Code |
-|---|---|---|
-| `read-only-guard` | Verifies `ws-hash/v1` pre/post workspace hash is unchanged for `read-only` steps | `READ_ONLY_VIOLATION` |
-| `require-pass-receipt` | Requires external step receipt `outcome === "pass"` (rejects unverified self-reports) | `EVIDENCE_MISMATCH` |
-| `require-provenance:<id>` | Requires a passing receipt for `<actionId\|stepId\|checkId>` in run receipts or external `AttestationReceipt` store (works with `--mock` via original transport preservation) | `EVIDENCE_MISMATCH` |
-| `external-write-gate` | Blocks `external-write` actions unless approved via a prior `suspend` resume signal or `params.allowExternalWrite === true` | `EXTERNAL_WRITE_APPROVAL_REQUIRED` |
-| `cross-vendor-blind-review` | Verifies a cross-vendor blind review receipt matches the current workspace `diffHash` (in `--mock`, auto-synthesizes receipts on read-only review steps and accepts `mocks["cross-vendor-blind-review"]`) | `MISSING_CROSS_VENDOR_REVIEW` |
-| `docsync-ace` | Runs optional workspace docsync adapter checks when configured (passes cleanly with advisory note otherwise) | `DOCSYNC_VIOLATION` |
-
-When an action with `compensate: "<cleanup-action-id>"` fails, `FlowEngine` automatically executes the compensating action and records the compensation receipt in the event log.
-
----
-
-## Built-In Starter Templates (`triggerMode: "manual"`)
-
-All 3 built-in starter templates are **experimental and strictly manual-only (`triggerMode: "manual"`)**:
-- Running them directly requires explicit manual confirmation (`manualConfirm: true` in `flow_run` or `--manual` in `cli.mjs run`). Unconfirmed calls—including from nested `composite` workflows—are denied at runtime with `MANUAL_TRIGGER_REQUIRED` and zero disk writes.
-- Once started manually, subsequent `flow_resume` / `cli.mjs resume` calls resume seamlessly using persisted `meta.json` without needing `manualConfirm` again.
-- Zero-token `flow_test` / `cli.mjs test --mock` dry-runs remain available at any time without side effects.
-
-| Workflow ID | Trigger Mode | Summary |
-|---|---|---|
-| `wf-multi-plan` | `manual` *(experimental)* | 3-perspective parallel divergence (`forEach` over minimal-kernel / adversarial-security / extensibility-ergonomics, all on the `deep-reasoning` tier model, so one model unless you give each item its own target) -> `mod.anonymize` (`Proposal A/B/C`) -> synthesis -> `suspend` (`<= 2KB` capsule) -> finalize |
-| `wf-compile-fix-review` | `manual` *(experimental)* | Bounded `unity.compile` + `agent.fix` loop -> provenance-gated read-only blind review -> `suspend` release gate -> summary |
-| `wf-config-table` | `manual` *(experimental)* | `config.validate` -> `config.export` (with `config.cleanup` compensation) -> `unity.compile` (`require-pass-receipt`) -> `suspend` sign-off -> summary |
-
----
-
-## Running Tests
+## Running Tests & Audits
 
 ```bash
-# Run all 6 agent-flow test suites (core, transports, engine, policies, mcp-server, templates)
-npm run test:agent-flow
+# Run all agent-flow v2 suites (foundation, membrane, scheduler, governance, adversarial-eight)
+node plugins/agent-flow/tests/run-all.mjs
 
-# Or run the full monorepo test & privacy audit suite
+# Run individual governance suite
+node --test plugins/agent-flow/tests/governance.test.mjs
+
+# Run public-repository privacy, secret, local-path & git-identity audit gate
+node scripts/privacy-audit.mjs
+
+# Run full monorepo suite
 npm test
 ```
