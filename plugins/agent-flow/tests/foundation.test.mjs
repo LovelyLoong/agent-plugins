@@ -836,25 +836,136 @@ test("5. Clean-room v2 guardrails: zero v1 baggage, single cross-base adapter, z
     }
   }
 
-  // 5d. Wave 2 stubs expose exact contract signatures & fail closed with NOT_IMPLEMENTED_WAVE2
-  assert.throws(() => anchorCompilerStub.compileAnchorDraft({ intent: "x" }), {
-    code: "NOT_IMPLEMENTED_WAVE2",
+  // 5d. All 6 Wave 2 modules are genuinely implemented, export locked CONTRACTS.md symbols, and have zero NOT_IMPLEMENTED_WAVE2 throws
+  const runtimeModules = flowModules.filter(
+    (p) => !path.relative(PLUGIN_ROOT, p).replace(/\\/g, "/").startsWith("tests/")
+  );
+  assert.equal(runtimeModules.length, 12, "Expected all 12 v2 runtime modules under plugins/agent-flow/");
+  for (const modPath of runtimeModules) {
+    const rel = path.relative(PLUGIN_ROOT, modPath).replace(/\\/g, "/");
+    const text = fs.readFileSync(modPath, "utf8");
+    assert.doesNotMatch(
+      text,
+      /(?:throw\s+[^\n]*|code\s*=\s*|createCodedError\s*\(\s*["'])NOT_IMPLEMENTED_WAVE2/,
+      `Runtime module ${rel} must not throw NOT_IMPLEMENTED_WAVE2 after Wave 2 implementation.`
+    );
+  }
+
+  for (const fnName of [
+    "compileAnchorDraft",
+    "reviseAnchorDraft",
+    "compileMinimumSemanticAssertion",
+    "validateAnchorContract",
+    "sealAnchorContractToRun",
+  ]) {
+    assert.equal(
+      typeof anchorCompilerStub[fnName],
+      "function",
+      `membrane/anchor-compiler.mjs must export function '${fnName}'`
+    );
+  }
+  const compiledSmoke = anchorCompilerStub.compileAnchorDraft({
+    intent: "Sync baseline and compile module cleanly",
   });
+  assert.equal(compiledSmoke.validation.valid, true);
+  assert.ok(compiledSmoke.locks.length >= 2 && compiledSmoke.locks.length <= 5);
+
+  for (const methodName of [
+    "getCapabilitySurface",
+    "checkToolAccess",
+    "evaluateSemanticAssertion",
+    "invokeManagedTool",
+    "dispatchAutonomousSubtask",
+    "auditPostUnlockArtifacts",
+    "checkCompletionGateReadiness",
+  ]) {
+    assert.equal(
+      typeof CapabilityMembrane.prototype[methodName],
+      "function",
+      `CapabilityMembrane must implement '${methodName}()'`
+    );
+  }
   assert.throws(() => new CapabilityMembrane({}).getCapabilitySurface(), {
-    code: "NOT_IMPLEMENTED_WAVE2",
+    code: "RUN_NOT_FOUND",
   });
-  assert.throws(() => new WorktreeAnchorManager({}).detectMode(), {
-    code: "NOT_IMPLEMENTED_WAVE2",
-  });
+
+  for (const methodName of [
+    "detectMode",
+    "createCleanroomAnchor",
+    "createBlindReviewAnchor",
+    "resetToCleanroomAnchor",
+    "createParallelRaceWorktrees",
+    "adoptWinningBranch",
+    "freezeRulingAnchor",
+    "disposeAnchor",
+    "disposeAllDisposableAnchors",
+  ]) {
+    assert.equal(
+      typeof WorktreeAnchorManager.prototype[methodName],
+      "function",
+      `WorktreeAnchorManager must implement '${methodName}()'`
+    );
+  }
+  const tmpNonGit = makeTempDir("af-v2-5d-nongit-");
+  try {
+    const modeRes = new WorktreeAnchorManager({ workspaceDir: tmpNonGit }).detectMode();
+    assert.equal(modeRes.isGitRepo, false);
+    assert.equal(modeRes.mode, "single-workspace-fallback");
+  } finally {
+    fs.rmSync(tmpNonGit, { recursive: true, force: true });
+  }
+
+  for (const methodName of [
+    "buildVerificationDossier",
+    "runBlindVerification",
+    "triggerForcedRebrain",
+    "runParallelRace",
+  ]) {
+    assert.equal(
+      typeof HeterogeneousScheduler.prototype[methodName],
+      "function",
+      `HeterogeneousScheduler must implement '${methodName}()'`
+    );
+  }
   assert.throws(() => new HeterogeneousScheduler({}).buildVerificationDossier({}), {
-    code: "NOT_IMPLEMENTED_WAVE2",
+    code: "MISSING_RUN_PATHS",
   });
+
+  for (const methodName of [
+    "recordHypothesis",
+    "recordInflection",
+    "buildSpineProjection",
+    "fetchTargetedEvidence",
+    "verifyIntegrity",
+    "traceFirstDivergenceCandidates",
+  ]) {
+    assert.equal(
+      typeof CausalLedgerService.prototype[methodName],
+      "function",
+      `CausalLedgerService must implement '${methodName}()'`
+    );
+  }
   assert.throws(() => new CausalLedgerService({}).verifyIntegrity(), {
-    code: "NOT_IMPLEMENTED_WAVE2",
+    code: "MISSING_RUN_PATHS",
   });
-  assert.throws(() => validateZeroCodePayload("ok"), { code: "NOT_IMPLEMENTED_WAVE2" });
+
+  assert.equal(typeof validateZeroCodePayload, "function");
+  assert.equal(validateZeroCodePayload("Clean architectural ruling summary.").valid, true);
+  assert.equal(validateZeroCodePayload("```js\nconst leak = 1;\n```").valid, false);
+  for (const methodName of [
+    "evaluateEscalationRequest",
+    "escalateNoCleanVerifier",
+    "applyMasterRuling",
+    "generateNeutralCriticReport",
+  ]) {
+    assert.equal(
+      typeof RulingCriticHub.prototype[methodName],
+      "function",
+      `RulingCriticHub must implement '${methodName}()'`
+    );
+  }
   await assert.rejects(() => new RulingCriticHub({}).evaluateEscalationRequest({}), {
-    code: "NOT_IMPLEMENTED_WAVE2",
+    code: "MISSING_RUN_PATHS",
   });
 
   // 5e. v2 MCP server & CLI outer shells smoke test

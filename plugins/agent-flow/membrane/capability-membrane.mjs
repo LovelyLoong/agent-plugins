@@ -314,6 +314,77 @@ function getLockTools(lock) {
   ];
 }
 
+function resolveActiveForbiddenPatterns(state) {
+  const contractZones = Array.isArray(state?.anchorContract?.forbiddenZones)
+    ? state.anchorContract.forbiddenZones
+    : [];
+  const hasForbiddenZoneAmendment =
+    Array.isArray(state?.amendments) &&
+    state.amendments.some((a) => a && Array.isArray(a.updatedForbiddenZones));
+
+  // 防退化因果说明: 主理人通过热注入裁决更新 forbiddenZones 后，anchorContract.forbiddenZones 即为唯一权威禁区集合，严禁从陈旧门锁的 forbiddenGlobs 复活已被移除或豁免的禁区（Redline #7）。
+  if (hasForbiddenZoneAmendment) {
+    return [...new Set(contractZones.filter(Boolean))];
+  }
+
+  const locks = Array.isArray(state?.anchorContract?.locks) ? state.anchorContract.locks : [];
+  return [
+    ...new Set(
+      [
+        ...contractZones,
+        ...locks
+          .filter((l) => l.kind === LOCK_KINDS.FORBIDDEN_ZONE && !l.waivedByAmendmentId)
+          .flatMap((l) => l.forbiddenGlobs || []),
+      ].filter(Boolean)
+    ),
+  ];
+}
+
+function resolveRequiredVendorForLock(state, lock, cleanTool, matchingVendorLock = null) {
+  const vc =
+    state?.anchorContract?.vendorConstraints &&
+    typeof state.anchorContract.vendorConstraints === "object"
+      ? state.anchorContract.vendorConstraints
+      : {};
+  const amendments = Array.isArray(state?.amendments) ? state.amendments : [];
+  const candidateKeys = [
+    ...new Set(
+      [
+        lock?.lockId,
+        cleanTool || null,
+        matchingVendorLock?.lockId || null,
+        ...getLockTools(lock),
+      ].filter(Boolean)
+    ),
+  ];
+
+  // 防退化因果说明: 评估门锁厂商约束时，主理人权威表 anchorContract.vendorConstraints 与热注入裁决 amendments[].updatedVendorConstraints 优先于门锁陈旧 assignedVendor；显式 null/"" 裁决立即豁免该厂商锁（Redline #7）。
+  for (const key of candidateKeys) {
+    if (Object.prototype.hasOwnProperty.call(vc, key)) {
+      const raw = vc[key];
+      if (raw === null || raw === "" || (typeof raw === "string" && raw.trim() === "")) {
+        return null;
+      }
+      const norm = normalizeVendor(raw);
+      if (norm) return norm;
+    }
+    for (let i = amendments.length - 1; i >= 0; i--) {
+      const uvc = amendments[i]?.updatedVendorConstraints;
+      if (!uvc || typeof uvc !== "object") continue;
+      if (Object.prototype.hasOwnProperty.call(uvc, key)) {
+        const raw = uvc[key];
+        if (raw === null || raw === "" || (typeof raw === "string" && raw.trim() === "")) {
+          return null;
+        }
+        const norm = normalizeVendor(raw);
+        if (norm) return norm;
+      }
+    }
+  }
+
+  return normalizeVendor(lock?.assignedVendor || matchingVendorLock?.assignedVendor);
+}
+
 function collectAllRedFlags(state) {
   const flags = [];
   for (const [lockId, token] of Object.entries(state?.tokens || {})) {
@@ -408,7 +479,7 @@ export class CapabilityMembrane {
       lockedTools,
       openAutonomousCapabilities: isAutonomous ? [...OPEN_AUTONOMOUS_CAPABILITIES] : [],
       tokens: structuredClone(state.tokens || {}),
-      forbiddenZones: [...(state.anchorContract?.forbiddenZones || [])],
+      forbiddenZones: resolveActiveForbiddenPatterns(state),
       vendorConstraints: { ...(state.anchorContract?.vendorConstraints || {}) },
       entropyBudget: structuredClone(state.entropyBudget),
       activeRedFlags: collectAllRedFlags(state),
@@ -468,12 +539,7 @@ export class CapabilityMembrane {
     const locks = Array.isArray(state.anchorContract?.locks) ? state.anchorContract.locks : [];
 
     // 1. Forbidden-zone guard (applies across ALL tool calls declaring target paths)
-    const activeForbiddenPatterns = [
-      ...(Array.isArray(state.anchorContract?.forbiddenZones) ? state.anchorContract.forbiddenZones : []),
-      ...locks
-        .filter((l) => l.kind === LOCK_KINDS.FORBIDDEN_ZONE && !l.waivedByAmendmentId)
-        .flatMap((l) => l.forbiddenGlobs || []),
-    ];
+    const activeForbiddenPatterns = resolveActiveForbiddenPatterns(state);
     const candidatePaths = collectCandidatePaths(targetPaths, args);
     for (const cand of candidatePaths) {
       for (const pattern of activeForbiddenPatterns) {
@@ -543,10 +609,14 @@ export class CapabilityMembrane {
 
     // 4. Open Autonomous Zone for undeclared/independent tools (ZERO stage walls at t=0!)
     if (matchedLocks.length === 0) {
-      const directVendorConstraint = normalizeVendor(
-        state.anchorContract?.vendorConstraints?.[cleanTool] ||
-          state.anchorContract?.vendorConstraints?.[actorRole]
-      );
+      const vc = state.anchorContract?.vendorConstraints || {};
+      const rawDirectVendor =
+        cleanTool && Object.prototype.hasOwnProperty.call(vc, cleanTool)
+          ? vc[cleanTool]
+          : actorRole && Object.prototype.hasOwnProperty.call(vc, actorRole)
+            ? vc[actorRole]
+            : null;
+      const directVendorConstraint = normalizeVendor(rawDirectVendor);
       if (directVendorConstraint) {
         const effectiveVendor = normalizeVendor(
           actorVendor || (actorRole === "host" ? state.hostVendor : null)
@@ -610,12 +680,7 @@ export class CapabilityMembrane {
           (cleanTool && getLockTools(vl).includes(cleanTool)) ||
           getLockTools(vl).includes(lock.lockId)
       );
-      const requiredVendor = normalizeVendor(
-        lock.assignedVendor ||
-          state.anchorContract?.vendorConstraints?.[lock.lockId] ||
-          (cleanTool ? state.anchorContract?.vendorConstraints?.[cleanTool] : null) ||
-          matchingVendorLock?.assignedVendor
-      );
+      const requiredVendor = resolveRequiredVendorForLock(state, lock, cleanTool, matchingVendorLock);
       if (requiredVendor) {
         const effectiveVendor = normalizeVendor(
           actorVendor || (actorRole === "host" ? state.hostVendor : null)
@@ -1358,12 +1423,7 @@ export class CapabilityMembrane {
 
     // Enforce forbidden zones for write-capable subtask dispatches
     if (effectiveIsolation === "shared-write" && Array.isArray(targetPaths) && targetPaths.length > 0) {
-      const forbiddenPatterns = [
-        ...(Array.isArray(state.anchorContract?.forbiddenZones) ? state.anchorContract.forbiddenZones : []),
-        ...(state.anchorContract?.locks || [])
-          .filter((l) => l.kind === LOCK_KINDS.FORBIDDEN_ZONE && !l.waivedByAmendmentId)
-          .flatMap((l) => l.forbiddenGlobs || []),
-      ];
+      const forbiddenPatterns = resolveActiveForbiddenPatterns(state);
       for (const cand of targetPaths) {
         for (const pat of forbiddenPatterns) {
           if (matchesForbiddenZone(cand, pat)) {
@@ -1594,19 +1654,33 @@ export class CapabilityMembrane {
         nowIso,
       });
 
-      const redFlag = {
-        code: "TOKEN_REVOKED_TAMPERING",
-        severity: "HIGH",
-        lockId,
-        mode: effectiveMode,
-        evidenceId: drawer.evidenceId,
-        diffs,
-        summary: `Post-unlock out-of-membrane overwrite detected on ${diffs.map((d) => d.path).join(", ")}`,
-      };
+      const action = effectiveMode === "red_flag" ? "red_flag" : "revoked";
+      // 防退化因果说明: 每处膜外篡改产物必须以扁平规范化结构落盘并返回（含 path/change/expectedSha256/actualSha256/detail/summary/evidenceId/detectedAt），保证盲审卷宗顶部红牌横幅准确呈现路径与哈希失配且杜绝重复计数（Redline #2）。
+      const lockRedFlags = diffs.map((diff) => {
+        const diffSummary = `Post-unlock out-of-membrane overwrite (${diff.change}) detected on ${diff.path}`;
+        return {
+          code: "TOKEN_REVOKED_TAMPERING",
+          severity: "HIGH",
+          lockId,
+          mode: effectiveMode,
+          action,
+          detectedAt: nowIso,
+          evidenceId: drawer.evidenceId,
+          path: diff.path,
+          change: diff.change,
+          expectedExists: diff.expectedExists,
+          actualExists: diff.actualExists,
+          expectedSha256: diff.expectedSha256 ?? null,
+          actualSha256: diff.actualSha256 ?? null,
+          diffs: [diff],
+          summary: diffSummary,
+          detail: diffSummary,
+        };
+      });
 
       if (effectiveMode === "red_flag") {
         // 防退化因果说明: red_flag 模式下保留令牌但向异构终验官卷宗顶部强制压入高危膜外篡改红牌（ARCHITECTURE.md §2.2 / Redline #2）。
-        recordOutOfMembraneRedFlag(this.runPaths, lockId, redFlag, { nowIso });
+        recordOutOfMembraneRedFlag(this.runPaths, lockId, lockRedFlags, { nowIso });
         appendSpineEvent(this.runPaths, {
           type: SPINE_EVENT_TYPES.LOCK_DENIED,
           actorRole: "membrane",
@@ -1628,7 +1702,7 @@ export class CapabilityMembrane {
         // 防退化因果说明: 默认 revoke 模式下一旦检测到受管产物在膜外被原生写操作篡改，立即自动吊销已点亮令牌迫使重过真实受管工具（Redline #2）。
         revokeCapabilityToken(this.runPaths, lockId, {
           reason: "TOKEN_REVOKED_TAMPERING",
-          redFlag,
+          redFlags: lockRedFlags,
           nowIso,
         });
         appendSpineEvent(this.runPaths, {
@@ -1650,7 +1724,7 @@ export class CapabilityMembrane {
       }
 
       affectedLockIds.push(lockId);
-      redFlags.push(redFlag);
+      redFlags.push(...lockRedFlags);
     }
 
     return {

@@ -7,11 +7,7 @@
     "url": "https://github.com/LovelyLoong"
   },
   "homepage": "https://github.com/LovelyLoong/agent-plugins",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/LovelyLoong/agent-plugins",
-    "license": "MIT"
-  },
+  "repository": "https://github.com/LovelyLoong/agent-plugins",
   "license": "MIT",
   "skills": "./skills/"
 }

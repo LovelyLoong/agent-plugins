@@ -34,7 +34,7 @@ Then tell the user to **start a new conversation** (or refresh MCP servers) so t
 |---|---|---|
 | [`plugins/agent-dispatch/`](plugins/agent-dispatch/) | **Universal Multi-Provider Cross-Model MCP (`agent-dispatch-mcp`)** + 3-tier global model router + dual-mode workflow engine (`task` & `guard`) + built-in opt-in **`cross-review`** guard workflow & unified `hook-runner.mjs` | Zero Unity dependencies; zero third-party npm packages |
 | [`plugins/unity-pool/`](plugins/unity-pool/) | **Unity Editor Concurrent Lease Pool MCP (`unity-pool-mcp`)** driving Unity's official CLI (Unity 6+), UniCLI, or plain batchmode, with machine-wide concurrency quota, worktree slot isolation (Unity project may sit in a repo subfolder), warm-idle eviction, orphan reaping, and tamper-evident `AttestationReceipt v1.0.0` | Zero `agent-dispatch` runtime dependencies; zero third-party npm packages |
-| [`plugins/agent-flow/`](plugins/agent-flow/) | **Durable Composable Workflow & Cross-Harness Handoff Fabric (`agent-flow-mcp` + `agent-flow` CLI)** with 6 open protocol-family transports, 3-tier overlay registry, Artifact Blackboard & `<=2KB` `HandoffCapsule v1`, Scoped Capability Gateway, and pluggable evidence-only policy interceptors | Decoupled package (optional bridge to `agent-dispatch` for `agent` steps); zero third-party npm packages |
+| [`plugins/agent-flow/`](plugins/agent-flow/) | **Capability Membrane & Lightweight Worktree Control Plane (`agent-flow-mcp` v2.0.0 + `agent-flow` CLI)** with 5 subsystems (2–5 Rigid Lock Anchor Compiler, Stateful Capability Token Membrane, On-Demand Worktree Anchors, Heterogeneous Blind Verification & Re-Brain Scheduler, Two-Layer Causal Ledger & Ruling/Critic Hub), 9 locked MCP tools, and 3 pre-mortem breakers | Unidirectional reuse of `agent-dispatch` & `unity-pool` receipts (zero reverse dependencies); zero third-party npm packages |
 
 ---
 
@@ -88,14 +88,15 @@ node ~/.agent-plugins/scripts/install.mjs --uninstall
 
 ## `agent-flow` Highlights
 
-See [`plugins/agent-flow/README.md`](plugins/agent-flow/README.md) for full documentation and JSON examples.
+See [`plugins/agent-flow/README.md`](plugins/agent-flow/README.md) (and [`ARCHITECTURE.md`](plugins/agent-flow/ARCHITECTURE.md)) for full v2 documentation, contracts, and JSON examples.
 
-- **11 MCP Tools (`agent-flow-mcp`)**: `flow_list_actions`, `flow_list_workflows`, `flow_save_action`, `flow_save_workflow`, `flow_validate`, `flow_test` (zero-token `--mock` sandbox), `flow_run`, `flow_submit` (non-blocking detached background runner), `flow_resume`, `flow_status` (with live `active`/`stale`/`resumable` process liveness), and `flow_invoke_tool` (Scoped Capability Gateway for step-scoped `allowedTools` leases).
-- **6 Open-Ended Protocol-Family Transports**: `cli`, `mcp`, `http`, `agent`, `module`, and `composite` — bind any local tool, stdio MCP server, REST API, heterogeneous model, ESM transform, or nested sub-workflow with zero engine changes.
-- **3-Tier Overlay Registry**: `builtin < user (~/.config/agent-flow/, $AGENT_FLOW_HOME, zero repo pollution) < project (<repo>/.agent-flow/)`. Defaults to `user` scope so personal recipes work across all repos without dirtying Git.
-- **`<=2KB` `HandoffCapsule v1` Cross-Harness Resume**: `suspend` gates emit a bounded `<= 2048` UTF-8 byte capsule (`question`, `options`, pass-by-reference `artifacts`, `verifiedEvidence`, `nextCommand`). Resume from any harness using only `runId` + `signal`, backed by an out-of-repo durable event log and **100% CAS skip-on-resume** for completed steps.
-- **Pluggable Evidence-Only Policies & Failure `compensate` Hooks**: Built-in interceptors (`read-only-guard`, `require-pass-receipt`, `require-provenance:<id>`, `external-write-gate`, `cross-vendor-blind-review`, `docsync-ace`) enforce verifiable evidence rather than model self-reports, while `compensate` hooks automatically trigger rollback/cleanup on failure.
-- **Built-In Starter Templates (Manual-Only / Experimental, `triggerMode: "manual"`)**: `wf-multi-plan` (3-perspective parallel divergence on one `deep-reasoning` tier model -> blind anonymization -> synthesis -> suspend), `wf-compile-fix-review` (bounded compile-fix loop -> provenance-gated blind review -> release gate), and `wf-config-table` (validate -> export with cleanup compensation -> compile receipt -> sign-off). All 3 built-in templates enforce `"triggerMode": "manual"` at runtime (`MANUAL_TRIGGER_REQUIRED` unless explicitly invoked with `manualConfirm: true` in `flow_run` or `--manual` on the CLI) and are never auto-triggered.
+- **9 Locked MCP Tools (`agent-flow-mcp` v2.0.0) & 11-Command JSON CLI**: `flow_anchor_compile`, `flow_anchor_seal`, `flow_membrane_status`, `flow_tool_invoke`, `flow_dispatch_subtask`, `flow_verify_gate`, `flow_escalate_conflict`, `flow_inject_ruling`, and `flow_audit_ledger` — backed by a global 5-state lifecycle (`anchoring` / `autonomous` / `verifying` / `awaiting_ruling` / terminal `delivered` & `halted`) with strictly out-of-repo external state isolation.
+- **Five Core Subsystems**: (1) Minimalist 2–5 Rigid Lock Anchor Compiler with non-weakening semantic assertions (`membrane/anchor-compiler.mjs`), (2) Stateful Capability Token Membrane keeping undeclared autonomous zones 100% open from t=0 (`membrane/capability-membrane.mjs`), (3) On-Demand Lightweight Git Worktree Anchor Manager with `single-workspace-fallback` outside Git (`worktree/anchor-manager.mjs`), (4) Heterogeneous Independent Verification & Re-Brain Scheduler (`scheduler/heterogeneous-scheduler.mjs`), and (5) Immutable Two-Layer Causal Ledger & Ruling/Critic Hub (`governance/causal-ledger.mjs`, `governance/ruling-critic-hub.mjs`).
+- **Three Pre-Mortem Breakers**:
+  - **Breaker #1 (Anti-Gaming & Tamper Revocation)**: Rejects empty/narrowed shortcut tool invocations with a 50% remaining entropy penalty (`SEMANTIC_ASSERTION_GAMING`), and fingerprints post-unlock artifacts (SHA-256) to auto-revoke out-of-membrane overwrites (`TOKEN_REVOKED_TAMPERING`) or inject top-of-dossier verifier red-flag banners.
+  - **Breaker #2 (Polluted-Vendor Exclusion, 2-Strike Re-Brain, Parallel Race & Monotonic Convergence)**: Excludes all `writePollutedVendors` fail-closed (`NO_CLEAN_HETEROGENEOUS_VENDOR` -> `awaiting_ruling`), forces cold-start heterogeneous re-brain after 2 consecutive rejections, runs dual-worktree heterogeneous parallel races with clean 3rd-vendor blind review and atomic adoption, and hard-breaks on non-decreasing post-rebrain blocking defects (`NON_MONOTONIC_DEFECTS`).
+  - **Breaker #3 (Two-Layer Causal Isolation & 3-Stage Anti-Interruption Funnel)**: Separates bounded hash-chained Layer 1 Spine summaries from write-once SHA-256 Layer 2 Drawers; absorbs routine errors internally, refutes false deadlocks via clean read-only probes, freezes confirmed conflicts indefinitely at zero compute with zero-code `MasterRulingCard` hot-injection resume (preserving unlocked tokens), and runs a Two-Phase Spine-First Neutral Critic against recency bias.
+- **8 Adversarial Acceptance Redlines & Zero Reverse Dependencies**: Verified across 5 test suites (`foundation`, `membrane`, `scheduler`, `governance`, `adversarial-eight`) covering all 8 adversarial redlines; reuses `agent-dispatch` & `unity-pool` attestation receipts unidirectionally via `core/dispatch-adapter.mjs` with zero reverse dependencies and zero third-party npm packages.
 
 ---
 
@@ -106,7 +107,7 @@ agent-plugins/
 ├── plugins/
 │   ├── agent-dispatch/      # Universal cross-model MCP, 3-tier router, guard workflows, hook-runner
 │   ├── unity-pool/          # Standalone Unity Editor lease pool MCP & CLI (official Unity CLI / UniCLI / batchmode)
-│   └── agent-flow/          # Durable workflow fabric MCP & CLI, 6 transports, blackboard/CAS, policies, templates
+│   └── agent-flow/          # Capability Membrane & lightweight worktree control plane MCP (9 tools), CLI & 5 subsystems
 ├── templates/
 │   ├── models.multi-cli.json
 │   ├── policy/cross-review.default.json
@@ -125,7 +126,7 @@ agent-plugins/
 npm test
 ```
 
-Runs all `agent-dispatch` tests (core, schemas, adversarial canaries, Python wire, dispatcher + guard workflows + hook-runner + MCP E2E), all `unity-pool` tests (golden hash parity, 10-tool MCP stdio, broker hardening, Unity-project-in-subfolder + official Unity CLI driver), all `agent-flow` tests (`npm run test:agent-flow`: core/registry/blackboard/CAS, 6 transports, engine/loops/suspend-resume, policies & Scoped Capability Gateway, 10-tool MCP stdio & CLI, and built-in templates), installer idempotency tests, and the public-repo privacy audit.
+Runs all `agent-dispatch` tests (core, schemas, adversarial canaries, Python wire, dispatcher + guard workflows + hook-runner + MCP E2E), all `unity-pool` tests (golden hash parity, 10-tool MCP stdio, broker hardening, Unity-project-in-subfolder + official Unity CLI driver), all `agent-flow` tests (`npm run test:agent-flow`: 5 suites — foundation state/ledger/paths/adapter, membrane/anchor-compiler/9-tool MCP stdio & CLI, worktree & heterogeneous scheduler, two-layer causal governance & ruling/critic hub, and 8 adversarial acceptance redlines), installer idempotency tests, and the public-repo privacy audit.
 
 ## License
 

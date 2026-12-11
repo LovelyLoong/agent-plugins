@@ -772,7 +772,7 @@ export function unlockCapabilityToken(
 export function revokeCapabilityToken(
   runPaths,
   lockId,
-  { reason = "OUT_OF_MEMBRANE_OVERWRITE", redFlag = null, nowIso = new Date().toISOString() } = {}
+  { reason = "OUT_OF_MEMBRANE_OVERWRITE", redFlag = null, redFlags = null, nowIso = new Date().toISOString() } = {}
 ) {
   return mutateRunState(runPaths, (state) => {
     const token = state.tokens?.[lockId];
@@ -783,11 +783,19 @@ export function revokeCapabilityToken(
     token.state = TOKEN_STATES.REVOKED;
     token.revokedAt = nowIso;
     token.revocationReason = String(reason || "OUT_OF_MEMBRANE_OVERWRITE");
-    if (redFlag && typeof redFlag === "object") {
+    const items = Array.isArray(redFlags)
+      ? redFlags
+      : Array.isArray(redFlag)
+        ? redFlag
+        : redFlag && typeof redFlag === "object"
+          ? [redFlag]
+          : [];
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
       token.outOfMembraneRedFlags.push({
         detectedAt: nowIso,
         action: "revoked",
-        ...redFlag,
+        ...item,
       });
     }
     state.updatedAt = nowIso;
@@ -810,11 +818,14 @@ export function recordOutOfMembraneRedFlag(
     if (!token) {
       throw createCodedError("UNKNOWN_LOCK_ID", `Capability lock '${lockId}' not found in sealed contract.`);
     }
-    token.outOfMembraneRedFlags.push({
-      detectedAt: nowIso,
-      action: "red_flag",
-      ...(redFlag && typeof redFlag === "object" ? redFlag : { detail: String(redFlag || "") }),
-    });
+    const items = Array.isArray(redFlag) ? redFlag : [redFlag];
+    for (const item of items) {
+      token.outOfMembraneRedFlags.push({
+        detectedAt: nowIso,
+        action: "red_flag",
+        ...(item && typeof item === "object" ? item : { detail: String(item || "") }),
+      });
+    }
     state.updatedAt = nowIso;
     return { state, token: structuredClone(token) };
   });
@@ -1175,17 +1186,122 @@ export function injectMasterRulingAmendment(
       }
     }
 
-    if (Array.isArray(updatedForbiddenZones)) {
-      state.anchorContract.forbiddenZones = [
-        ...new Set(updatedForbiddenZones.map((z) => normRel(z)).filter(Boolean)),
-      ].sort(codepointCmp);
+    if (cleanAdded.length > 0 && !Array.isArray(updatedForbiddenZones)) {
+      const addedGlobs = state.anchorContract.locks
+        .filter((l) => cleanAdded.includes(l.lockId))
+        .flatMap((l) => l.forbiddenGlobs || []);
+      if (addedGlobs.length > 0) {
+        state.anchorContract.forbiddenZones = [
+          ...new Set(
+            [...(state.anchorContract.forbiddenZones || []), ...addedGlobs]
+              .map((z) => normRel(z))
+              .filter(Boolean)
+          ),
+        ].sort(codepointCmp);
+      }
     }
 
-    if (updatedVendorConstraints && typeof updatedVendorConstraints === "object") {
-      state.anchorContract.vendorConstraints = {
-        ...state.anchorContract.vendorConstraints,
-        ...updatedVendorConstraints,
+    if (cleanAdded.length > 0) {
+      for (const lock of state.anchorContract.locks) {
+        if (cleanAdded.includes(lock.lockId) && lock.assignedVendor) {
+          state.anchorContract.vendorConstraints = state.anchorContract.vendorConstraints || {};
+          if (!Object.prototype.hasOwnProperty.call(state.anchorContract.vendorConstraints, lock.lockId)) {
+            state.anchorContract.vendorConstraints[lock.lockId] = lock.assignedVendor;
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(updatedForbiddenZones)) {
+      const nextForbiddenZones = [
+        ...new Set(updatedForbiddenZones.map((z) => normRel(z)).filter(Boolean)),
+      ].sort(codepointCmp);
+      state.anchorContract.forbiddenZones = nextForbiddenZones;
+      const authoritativeZoneSet = new Set(nextForbiddenZones);
+      // 防退化因果说明: 主理人通过热注入裁决更新 forbiddenZones 时，必须以主理人最新禁区清单为权威源同步更新/清空门锁上的陈旧 forbiddenGlobs，严禁陈旧锁字段私自复活已被解除的禁区（Redline #7）。
+      for (const lock of state.anchorContract.locks) {
+        if (lock.kind === LOCK_KINDS.FORBIDDEN_ZONE) {
+          lock.forbiddenGlobs = lock.waivedByAmendmentId ? [] : [...nextForbiddenZones];
+        } else if (Array.isArray(lock.forbiddenGlobs) && lock.forbiddenGlobs.length > 0) {
+          lock.forbiddenGlobs = lock.forbiddenGlobs.filter((g) => authoritativeZoneSet.has(normRel(g)));
+        }
+      }
+    }
+
+    let normalizedVendorAmendment = null;
+    if (
+      updatedVendorConstraints &&
+      typeof updatedVendorConstraints === "object" &&
+      !Array.isArray(updatedVendorConstraints)
+    ) {
+      const nextVendorConstraints = {
+        ...(state.anchorContract.vendorConstraints &&
+        typeof state.anchorContract.vendorConstraints === "object"
+          ? state.anchorContract.vendorConstraints
+          : {}),
       };
+      normalizedVendorAmendment = {};
+      const slugifyVendorKey = (raw) =>
+        String(raw || "")
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 48) || "role";
+
+      // 防退化因果说明: 主理人通过热注入裁决更新或解除（null/""）vendorConstraints 时，必须归一化厂商并同步更新对应门锁的 assignedVendor 与关联键，严禁陈旧锁字段覆盖主理人最新厂商指派（Redline #7）。
+      for (const [rawKey, rawVal] of Object.entries(updatedVendorConstraints)) {
+        const key = String(rawKey || "").trim();
+        if (!key) continue;
+        const isCleared =
+          rawVal === null || rawVal === "" || (typeof rawVal === "string" && rawVal.trim() === "");
+        const normVendor = isCleared ? null : normalizeVendor(rawVal);
+
+        const syntheticVendorLockId = key.startsWith("lock_")
+          ? key
+          : `lock_vendor_${slugifyVendorKey(key)}`;
+        const matchingLocks = state.anchorContract.locks.filter((lock) => {
+          if (lock.lockId === key) return true;
+          if (lock.toolName && lock.toolName === key) return true;
+          if (Array.isArray(lock.gatedTools) && lock.gatedTools.includes(key)) return true;
+          if (lock.kind === LOCK_KINDS.VENDOR_ASSIGNMENT && lock.lockId === syntheticVendorLockId) {
+            return true;
+          }
+          return false;
+        });
+
+        if (isCleared || !normVendor) {
+          delete nextVendorConstraints[key];
+          normalizedVendorAmendment[key] = null;
+          for (const lock of matchingLocks) {
+            lock.assignedVendor = null;
+            delete nextVendorConstraints[lock.lockId];
+            if (lock.toolName && Object.prototype.hasOwnProperty.call(nextVendorConstraints, lock.toolName)) {
+              delete nextVendorConstraints[lock.toolName];
+            }
+            for (const gt of Array.isArray(lock.gatedTools) ? lock.gatedTools : []) {
+              if (Object.prototype.hasOwnProperty.call(nextVendorConstraints, gt)) {
+                delete nextVendorConstraints[gt];
+              }
+            }
+          }
+        } else {
+          nextVendorConstraints[key] = normVendor;
+          normalizedVendorAmendment[key] = normVendor;
+          for (const lock of matchingLocks) {
+            lock.assignedVendor = normVendor;
+            nextVendorConstraints[lock.lockId] = normVendor;
+            if (lock.toolName && Object.prototype.hasOwnProperty.call(nextVendorConstraints, lock.toolName)) {
+              nextVendorConstraints[lock.toolName] = normVendor;
+            }
+            for (const gt of Array.isArray(lock.gatedTools) ? lock.gatedTools : []) {
+              if (Object.prototype.hasOwnProperty.call(nextVendorConstraints, gt)) {
+                nextVendorConstraints[gt] = normVendor;
+              }
+            }
+          }
+        }
+      }
+      state.anchorContract.vendorConstraints = nextVendorConstraints;
     }
 
     const amendment = {
@@ -1200,8 +1316,8 @@ export function injectMasterRulingAmendment(
         ? [...state.anchorContract.forbiddenZones]
         : null,
       updatedVendorConstraints:
-        updatedVendorConstraints && typeof updatedVendorConstraints === "object"
-          ? { ...updatedVendorConstraints }
+        normalizedVendorAmendment !== null
+          ? { ...normalizedVendorAmendment }
           : null,
       overrideAllowCleanSelfCheck: overrideAllowCleanSelfCheck === true,
     };

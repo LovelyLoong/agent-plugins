@@ -105,22 +105,83 @@ function formatTargetString(targetLike) {
 
 function collectStateRedFlags(state, extraRedFlags = []) {
   const collected = [];
-  const seen = new Set();
+  const indexByKey = new Map();
+
+  // 防退化因果说明: 统一展开嵌套 diffs[] 与扁平红牌结构，并按 (lockId, path, expectedSha256, actualSha256, evidenceId) 去重优先保留持久化时间戳，杜绝同一篡改产物在盲审卷宗中丢失路径/哈希详情或重复计数（Redline #2）。
+  const upsertEntry = (entry) => {
+    const key = `${entry.lockId}|${entry.path || ""}|${entry.expectedSha256 || ""}|${entry.actualSha256 || ""}|${entry.evidenceId || ""}`;
+    if (indexByKey.has(key)) {
+      const existing = collected[indexByKey.get(key)];
+      if (!existing.detectedAt && entry.detectedAt) existing.detectedAt = entry.detectedAt;
+      if (!existing.change && entry.change) existing.change = entry.change;
+      if (!existing.detail && entry.detail) existing.detail = entry.detail;
+      if (!existing.summary && entry.summary) existing.summary = entry.summary;
+      if (!existing.code && entry.code) existing.code = entry.code;
+      if (!existing.severity && entry.severity) existing.severity = entry.severity;
+      if ((!existing.action || existing.action === "red_flag") && entry.action === "revoked") {
+        existing.action = entry.action;
+      }
+      return;
+    }
+    indexByKey.set(key, collected.length);
+    collected.push(entry);
+  };
+
   const pushFlag = (lockId, rawFlag) => {
     if (!rawFlag || typeof rawFlag !== "object") return;
-    const entry = {
-      lockId: lockId || rawFlag.lockId || "unknown",
+    const resolvedLockId = lockId || rawFlag.lockId || "unknown";
+    const resolvedAction =
+      rawFlag.action ||
+      (rawFlag.mode === "revoke" ? "revoked" : rawFlag.mode === "red_flag" ? "red_flag" : "red_flag");
+    const rawDetail = rawFlag.detail || rawFlag.summary || rawFlag.reason || null;
+    const rawSummary = rawFlag.summary || rawFlag.detail || rawFlag.reason || null;
+
+    if (Array.isArray(rawFlag.diffs) && rawFlag.diffs.length > 0) {
+      let expandedAny = false;
+      for (const diff of rawFlag.diffs) {
+        if (!diff || typeof diff !== "object") continue;
+        expandedAny = true;
+        const diffPath = diff.path || rawFlag.path || null;
+        const diffChange = diff.change || rawFlag.change || null;
+        const diffDetail =
+          diff.detail ||
+          diff.summary ||
+          rawDetail ||
+          (diffPath
+            ? `Post-unlock out-of-membrane overwrite${diffChange ? ` (${diffChange})` : ""} detected on ${diffPath}`
+            : null);
+        upsertEntry({
+          lockId: resolvedLockId,
+          code: rawFlag.code || null,
+          severity: rawFlag.severity || null,
+          action: resolvedAction,
+          path: diffPath,
+          change: diffChange,
+          expectedSha256: diff.expectedSha256 ?? rawFlag.expectedSha256 ?? null,
+          actualSha256: diff.actualSha256 ?? rawFlag.actualSha256 ?? null,
+          detail: diffDetail,
+          summary: diff.summary || rawSummary || diffDetail,
+          evidenceId: diff.evidenceId || rawFlag.evidenceId || null,
+          detectedAt: diff.detectedAt || rawFlag.detectedAt || null,
+        });
+      }
+      if (expandedAny) return;
+    }
+
+    upsertEntry({
+      lockId: resolvedLockId,
+      code: rawFlag.code || null,
+      severity: rawFlag.severity || null,
+      action: resolvedAction,
       path: rawFlag.path || null,
-      action: rawFlag.action || "red_flag",
+      change: rawFlag.change || null,
+      expectedSha256: rawFlag.expectedSha256 ?? null,
+      actualSha256: rawFlag.actualSha256 ?? null,
+      detail: rawDetail,
+      summary: rawSummary,
+      evidenceId: rawFlag.evidenceId || null,
       detectedAt: rawFlag.detectedAt || null,
-      expectedSha256: rawFlag.expectedSha256 || null,
-      actualSha256: rawFlag.actualSha256 || null,
-      detail: rawFlag.detail || rawFlag.reason || null,
-    };
-    const key = `${entry.lockId}|${entry.path || ""}|${entry.actualSha256 || ""}|${entry.detectedAt || ""}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    collected.push(entry);
+    });
   };
 
   for (const [lockId, tok] of Object.entries(state?.tokens || {})) {
@@ -145,12 +206,15 @@ function buildRedFlagBanner(redFlags) {
   for (const rf of redFlags) {
     const parts = [`lock=${rf.lockId}`];
     if (rf.path) parts.push(`path=${rf.path}`);
+    if (rf.change) parts.push(`change=${rf.change}`);
     if (rf.action) parts.push(`action=${rf.action}`);
     if (rf.expectedSha256 || rf.actualSha256) {
       parts.push(`expected=${rf.expectedSha256 || "none"}`);
       parts.push(`actual=${rf.actualSha256 || "none"}`);
     }
-    if (rf.detail) parts.push(`detail=${truncateText(rf.detail, 120)}`);
+    if (rf.evidenceId) parts.push(`evidence=${rf.evidenceId}`);
+    const detailText = rf.detail || rf.summary;
+    if (detailText) parts.push(`detail=${truncateText(detailText, 120)}`);
     lines.push(`- ${parts.join(" | ")}`);
   }
   lines.push("========================================================================");
@@ -356,9 +420,16 @@ export class HeterogeneousScheduler {
         const expectedExists = Boolean(expected?.exists);
         const actualExists = Boolean(actual?.exists);
         if (expectedExists !== actualExists || (expected?.sha256 ?? null) !== (actual?.sha256 ?? null)) {
+          const change =
+            expectedExists && !actualExists
+              ? "deleted"
+              : !expectedExists && actualExists
+                ? "created"
+                : "modified";
           mismatches.push({
             lockId,
             path: rel,
+            change,
             expectedExists,
             actualExists,
             expectedSha256: expected?.sha256 ?? null,
@@ -379,18 +450,46 @@ export class HeterogeneousScheduler {
         nowIso,
       });
 
-      for (const m of mismatches) {
-        const flag = { ...m, evidenceId: drawer.evidenceId, action: mode === "red_flag" ? "red_flag" : "revoked" };
-        redFlags.push(flag);
-        if (mode === "red_flag") {
-          recordOutOfMembraneRedFlag(this.runPaths, lockId, flag, { nowIso });
-        } else {
-          revokeCapabilityToken(this.runPaths, lockId, {
-            reason: "TOKEN_REVOKED_TAMPERING",
-            redFlag: flag,
-            nowIso,
-          });
-        }
+      const effectiveMode = mode === "red_flag" ? "red_flag" : "revoke";
+      const action = effectiveMode === "red_flag" ? "red_flag" : "revoked";
+      const lockFlags = mismatches.map((m) => {
+        const flagSummary = `Post-unlock out-of-membrane overwrite (${m.change}) detected on ${m.path}`;
+        const diffItem = {
+          path: m.path,
+          change: m.change,
+          expectedExists: m.expectedExists,
+          actualExists: m.actualExists,
+          expectedSha256: m.expectedSha256 ?? null,
+          actualSha256: m.actualSha256 ?? null,
+        };
+        return {
+          code: "TOKEN_REVOKED_TAMPERING",
+          severity: "HIGH",
+          lockId,
+          mode: effectiveMode,
+          action,
+          detectedAt: nowIso,
+          evidenceId: drawer.evidenceId,
+          path: m.path,
+          change: m.change,
+          expectedExists: m.expectedExists,
+          actualExists: m.actualExists,
+          expectedSha256: m.expectedSha256 ?? null,
+          actualSha256: m.actualSha256 ?? null,
+          diffs: [diffItem],
+          summary: flagSummary,
+          detail: flagSummary,
+        };
+      });
+      redFlags.push(...lockFlags);
+      if (effectiveMode === "red_flag") {
+        recordOutOfMembraneRedFlag(this.runPaths, lockId, lockFlags, { nowIso });
+      } else {
+        revokeCapabilityToken(this.runPaths, lockId, {
+          reason: "TOKEN_REVOKED_TAMPERING",
+          redFlags: lockFlags,
+          nowIso,
+        });
       }
 
       appendSpineEvent(this.runPaths, {
@@ -450,7 +549,7 @@ export class HeterogeneousScheduler {
         evidenceId: tok?.evidenceId || null,
         receiptId: tok?.receiptId || null,
         unlockCount: Number(tok?.unlockCount || 0),
-        redFlagCount: Array.isArray(tok?.outOfMembraneRedFlags) ? tok.outOfMembraneRedFlags.length : 0,
+        redFlagCount: allRedFlags.filter((rf) => rf.lockId === lock.lockId).length,
       };
     });
 

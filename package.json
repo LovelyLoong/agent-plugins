@@ -1,7 +1,7 @@
 {
   "name": "agent-plugins",
   "version": "1.0.0",
-  "description": "Zero-dependency open-source plugin monorepo for AI coding agents: universal multi-provider agent-dispatch MCP + guard workflows, unity-pool-mcp concurrent Unity Editor lease broker, and agent-flow durable workflow orchestration fabric.",
+  "description": "Zero-dependency open-source plugin monorepo for AI coding agents: universal multi-provider agent-dispatch MCP + guard workflows, unity-pool-mcp concurrent Unity Editor lease broker, and agent-flow v2 Capability Membrane & Lightweight Worktree Control Plane.",
   "type": "module",
   "license": "MIT",
   "repository": {

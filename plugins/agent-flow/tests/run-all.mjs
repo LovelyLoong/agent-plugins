@@ -56,6 +56,7 @@ function main() {
   const results = [];
   let overallOk = suites.length > 0;
 
+  // 防退化因果说明: 任何单测或八大对抗性红线套件失败均必须以非零退出码阻断上线，严禁静默吞错或跳过失败套件。
   for (const suite of suites) {
     const abs = path.join(__dirname, suite);
     const t0 = Date.now();
