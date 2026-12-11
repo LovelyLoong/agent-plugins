@@ -50,8 +50,10 @@ function parseNodeTestTap(output) {
   const summarySkipped = grab("skipped") ?? 0;
   const summaryTodo = grab("todo") ?? 0;
 
-  // Parse TAP test result lines so file-only empty wrappers (e.g. `1..0` + `ok 1 - test\foo.test.mjs`)
-  // cannot spoof minTestsExecuted >= 1 when --test-name-pattern matches 0 leaf tests.
+  // Parse TAP test result lines (and Node 24+ default `spec` reporter lines when no TAP
+  // lines are present) so file-only empty wrappers (e.g. `1..0` + `ok 1 - test\foo.test.mjs`
+  // or `✔ test\foo.test.mjs (62.18ms)`) cannot spoof minTestsExecuted >= 1 when
+  // --test-name-pattern matches 0 leaf tests.
   const tapLineRe = /^([ \t]*)(not ok|ok)\s+\d+(?:\s*-\s*(.*))?$/gm;
   const tapEntries = [];
   let m;
@@ -64,6 +66,25 @@ function parseNodeTestTap(output) {
       name: cleanName,
       isSkipped: /#\s*(?:SKIP|TODO)\b/i.test(rest),
     });
+  }
+
+  if (tapEntries.length === 0) {
+    const specBody = text.split(/^(?:[✖✗]\s+failing tests:|ℹ\s+tests\s+\d+)\s*$/m)[0];
+    const specLineRe = /^([ \t]*)([✔✓✖✗﹣⊘])\s+(.*)$/gm;
+    while ((m = specLineRe.exec(specBody)) !== null) {
+      const rest = (m[3] || "").trim();
+      const isSkipped = m[2] === "﹣" || m[2] === "⊘" || /#\s*(?:SKIP|TODO)\b/i.test(rest);
+      const cleanName = rest
+        .replace(/\s*#.*$/, "")
+        .replace(/\s*\(\d+(?:\.\d+)?\s*(?:ms|s)\)\s*$/i, "")
+        .trim();
+      tapEntries.push({
+        indent: m[1].length,
+        isPass: m[2] === "✔" || m[2] === "✓",
+        name: cleanName,
+        isSkipped,
+      });
+    }
   }
 
   let hasFileWrappers = false;
