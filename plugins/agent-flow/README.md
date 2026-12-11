@@ -27,16 +27,17 @@ plugins/agent-flow/
 ├── ARCHITECTURE.md                  # Supreme v2 architecture constitution
 ├── CONTRACTS.md                     # Locked Wave 1–3 module signatures, state table & error codes
 ├── plugin.json                      # Plugin manifest (v2.0.0)
-├── cli.mjs                          # Structured JSON CLI (`agent-flow`, 11 subcommands)
-├── mcp-server.mjs                   # Stdio JSON-RPC 2.0 MCP server (`agent-flow-mcp`, 9 locked tools)
+├── cli.mjs                          # Structured JSON CLI (`agent-flow`, 12 subcommands)
+├── mcp-server.mjs                   # Stdio JSON-RPC 2.0 MCP server (`agent-flow-mcp`, 10 locked tools)
 ├── core/
-│   ├── paths.mjs                    # Out-of-repo external state resolution & linked worktree isolation
-│   ├── dispatch-adapter.mjs         # Single unidirectional bridge to agent-dispatch & unity-pool receipts
+│   ├── paths.mjs                    # Out-of-repo external state & blueprint store isolation
+│   ├── dispatch-adapter.mjs         # Single unidirectional bridge, host auto-detect & adaptive vendor routing
 │   ├── state-machine.mjs            # Global 5-state lifecycle + atomic Stateful Capability Token Ledger
 │   └── ledger-store.mjs             # Layer 1 hash-chained Spine + Layer 2 write-once SHA-256 Drawers
 ├── membrane/
-│   ├── anchor-compiler.mjs          # Subsystem 1: Minimalist 2–5 rigid lock compiler & semantic assertions
-│   └── capability-membrane.mjs      # Subsystem 2: Stateful bus gatekeeper + Pre-Mortem Breaker #1
+│   ├── anchor-compiler.mjs          # Subsystem 1a: Minimalist 2–5 rigid lock compiler & semantic assertions
+│   ├── blueprint-registry.mjs       # Subsystem 1b: Role-free reusable Workflow Blueprints & pinned toolScripts
+│   └── capability-membrane.mjs      # Subsystem 2: Stateful bus gatekeeper, child-worktree guard & Breaker #1
 ├── worktree/
 │   └── anchor-manager.mjs           # Subsystem 3: Thin on-demand Git worktree anchors + non-Git fallback
 ├── scheduler/
@@ -90,6 +91,9 @@ Durable state lives **strictly outside** the target workspace, main Git reposito
 
 ```text
 <stateBaseDir>/                      # $AGENT_FLOW_STATE_DIR > $AGENT_FLOW_HOME/state > OS local app data
+├── blueprints/
+│   ├── index.json                   # Monotonic numeric blueprintNo (#1, #2, ...) + name/alias index
+│   └── <blueprintId>.json           # Reusable role-free blueprint (locks + pinned toolScripts + topology)
 ├── runs/<runId>/
 │   ├── state.json                   # Atomic 5-state lifecycle & Stateful Capability Token Ledger
 │   ├── spine.jsonl                  # Layer 1: Hash-chained bounded Causal Inflection Spine
@@ -115,10 +119,21 @@ node ~/.agent-plugins/scripts/install.mjs --plugins agent-flow
 node plugins/agent-flow/cli.mjs doctor --workspace /abs/path/to/repo
 ```
 
-### CLI Quickstart (11 Subcommands)
+### CLI Quickstart (12 Subcommands)
 
 ```bash
-# 1. Compile a 2-5 rigid lock draft from Master intent & hard constraints
+# 0. Optional: Save a reusable role-free Workflow Blueprint (+ pinned verification script) and launch by #1 or name
+node plugins/agent-flow/cli.mjs blueprint save \
+  --workspace /abs/path/to/repo \
+  --name "Safe Storage Refactor" \
+  --intent "Refactor storage codec without modifying kernel module" \
+  --constraints '["Sync baseline before build", "Compile must pass with zero errors"]' \
+  --forbidden-zones '["core/kernel/**"]' \
+  --topology '{"independencePolicy":"adaptive_peer_cross_review"}'
+
+node plugins/agent-flow/cli.mjs blueprint launch 1 --workspace /abs/path/to/repo
+
+# 1. Or compile an ad-hoc 2-5 rigid lock draft from Master intent & hard constraints
 node plugins/agent-flow/cli.mjs anchor-compile \
   --workspace /abs/path/to/repo \
   --intent "Refactor storage codec without modifying kernel module" \
@@ -182,21 +197,32 @@ Always pass `workspaceDir: "/abs/path/to/repo"` on MCP calls:
 
 ## Locked Interface Reference
 
-### 9 MCP Tools (`agent-flow-mcp` v2.0.0)
+### 10 MCP Tools (`agent-flow-mcp` v2.0.0)
 
 | MCP Tool | CLI Equivalent | Summary |
 |---|---|---|
 | `flow_anchor_compile` | `anchor-compile` | Compile or revise a minimal 2–5 rigid capability lock draft |
-| `flow_anchor_seal` | `anchor-seal` | Validate and seal a confirmed anchor contract into external run state |
-| `flow_membrane_status` | `status` | Inspect 5-state lifecycle, capability tokens, entropy, polluted vendors, anchors, and active suspension |
-| `flow_tool_invoke` | `invoke` | Execute a managed tool through the membrane with prerequisite, semantic, and fingerprint checks |
-| `flow_dispatch_subtask` | `dispatch` | Dispatch open-zone cross-vendor subtasks via `agent-dispatch` with automatic write-pollution tracking |
-| `flow_verify_gate` | `verify` | Run read-only blind verification, 2-strike forced re-brain, and monotonic defect circuit breaking |
+| `flow_anchor_seal` | `anchor-seal` | Validate and seal a confirmed anchor contract into external run state (auto-detecting host vendor) |
+| `flow_blueprint` | `blueprint` | Save, list, get, launch, or delete reusable role-free Workflow Blueprints & SHA-256-pinned `toolScripts` by `#number`, ID, or name |
+| `flow_membrane_status` | `status` | Inspect 5-state lifecycle, capability tokens, entropy, polluted vendors, anchors, canonical/child workspace convergence, and active suspension |
+| `flow_tool_invoke` | `invoke` | Execute a managed tool or bound blueprint `toolScript` through the membrane with prerequisite, script-pin, semantic, and fingerprint checks |
+| `flow_dispatch_subtask` | `dispatch` | Dispatch role-free cross-vendor subtasks (`read-only`, `isolated-worktree`, or `shared-write`) via `agent-dispatch` |
+| `flow_verify_gate` | `verify` | Run read-only blind verification, 2-strike forced re-brain, adaptive peer cross-review, and monotonic defect circuit breaking |
 | `flow_escalate_conflict` | `escalate` | Evaluate conflict/tradeoff escalation via the 3-stage anti-interruption funnel & refutation probe |
 | `flow_inject_ruling` | `ruling` | Hot-inject a Master ruling amendment (preserving unlocked tokens) or terminate an `awaiting_ruling` run |
 | `flow_audit_ledger` | `audit` | Inspect Layer 1 Spine, cryptographic ledger integrity, bounded Layer 2 Drawers, or Neutral Critic report |
 
 Additional CLI commands: `help`, `doctor`.
+
+---
+
+## Universal Host-Harness Interoperability (Global Multi-Host & `1`/`2`/`3+`-Vendor Support)
+
+Agent Flow v2 is built as a **host-agnostic control plane** that composes cleanly with any host harness's native dynamic orchestration:
+- **Any Host Harness**: Works identically with **Claude Code** (Subagents, Agent Teams, `--worktree`), **Codex CLI** (parallel sandboxes), **Antigravity** (Swarm, Teamwork, Workflows), **Gemini CLI**, **Orca worktrees**, or generic MCP clients.
+- **Canonical Workspace Convergence (`CHILD_WORKSPACE_UNMERGED`)**: Native child worktrees explore and code freely in open autonomous zones, then merge back into the sealed canonical workspace before unlocking milestone/final gates — preventing split-brain artifact fingerprints across child worktrees.
+- **Role-Free Topology (`PERSONA_ROLEPLAY_FORBIDDEN`)**: Blueprints and subtask dispatches capture objective capability locks, deterministic check scripts, and isolation modes (`read-only`, `isolated-worktree`, `shared-write`) rather than fragile persona cosplay.
+- **Adaptive Vendor Topologies**: Supports strict 3+-vendor blind verification (`strict_heterogeneous`), 2-vendor cross-branch peer blind review (`adaptive_peer_cross_review`), and explicit Master-opted solo-subscription cleanroom fallback (`single_vendor_cleanroom_fallback`, active strictly when `<= 1` distinct vendor exists on the machine).
 
 ---
 

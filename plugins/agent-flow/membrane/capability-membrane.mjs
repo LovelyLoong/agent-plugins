@@ -17,14 +17,25 @@
  *   - Breaker #1b (Post-unlock out-of-membrane overwrite -> auto-revoke token or verifier red flag)
  * ============================================================================
  */
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import {
   computeArtifactFingerprints,
+  computeWorkspaceDiffSnapshot,
+  execGitSync,
   findReceiptAcrossStores,
+  listChangedFiles,
   matchesIgnorePath,
+  normKey,
   normRel,
+  normSlash,
   normalizeVendor,
+  resolveGitRoots,
   resolveTargetVendor,
+  terminateProcessTree,
 } from "../core/dispatch-adapter.mjs";
+import { WorktreeAnchorManager } from "../worktree/anchor-manager.mjs";
 import {
   FLOW_STATES,
   FLOW_SUBPHASES,
@@ -56,9 +67,560 @@ const FULL_WORKSPACE_SCOPE_MARKERS = new Set([".", "./", "*", "**", "all"]);
 const OPEN_AUTONOMOUS_CAPABILITIES = Object.freeze([
   "read_only_research",
   "cross_vendor_subtask_dispatch",
+  "isolated_worktree_subtask_dispatch",
   "host_native_parallel_orchestration",
   "design_and_planning",
 ]);
+
+function tryRealpathSafe(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(String(p));
+  }
+}
+
+/**
+ * Compares the caller's active workspace against the run's sealed canonical workspace
+ * so child/sibling worktrees (Claude Code `--worktree`, Gemini Swarm `share`/`branch`,
+ * Codex sandboxes, Orca worktrees) are cleanly identified across platforms.
+ */
+export function resolveWorkspaceConvergenceContext(canonicalWorkspaceDir, callerWorkspaceDir = null) {
+  const canonAbs = path.resolve(String(canonicalWorkspaceDir || process.cwd()));
+  const callerAbs = callerWorkspaceDir
+    ? path.resolve(String(callerWorkspaceDir))
+    : canonAbs;
+  const canonReal = tryRealpathSafe(canonAbs);
+  const callerReal = tryRealpathSafe(callerAbs);
+  const isCanonicalWorkspace =
+    normKey(canonAbs) === normKey(callerAbs) ||
+    normKey(canonReal) === normKey(callerReal);
+
+  return {
+    canonicalWorkspaceDir: normSlash(canonAbs),
+    callerWorkspaceDir: normSlash(callerAbs),
+    isCanonicalWorkspace,
+    pendingMergeToCanonicalRequired: !isCanonicalWorkspace,
+  };
+}
+
+function resolveBoundToolScript(state, { lockId = null, toolName = null, args = {} } = {}) {
+  const scriptsMap = state?.anchorContract?.toolScripts;
+  if (!scriptsMap || typeof scriptsMap !== "object" || Array.isArray(scriptsMap)) {
+    return null;
+  }
+  const explicitId =
+    args && typeof args === "object" && typeof args.scriptId === "string" && args.scriptId.trim()
+      ? args.scriptId.trim()
+      : null;
+  if (explicitId && scriptsMap[explicitId]) {
+    return scriptsMap[explicitId];
+  }
+  const scripts = Object.values(scriptsMap);
+  if (lockId) {
+    const byLock = scripts.find((s) => s && s.lockId === lockId);
+    if (byLock) return byLock;
+  }
+  if (toolName) {
+    const clean = String(toolName).trim();
+    const byTool = scripts.find(
+      (s) => s && (s.toolName === clean || `script.${s.scriptId}` === clean || s.scriptId === clean)
+    );
+    if (byTool) return byTool;
+  }
+  return null;
+}
+
+function buildExecutionArgsFromBoundScript(script, callerArgs = {}, workspaceDir) {
+  const baseArgs =
+    callerArgs && typeof callerArgs === "object" && !Array.isArray(callerArgs)
+      ? { ...callerArgs }
+      : {};
+  if (script.timeoutMs && baseArgs.timeoutMs === undefined) {
+    baseArgs.timeoutMs = script.timeoutMs;
+  }
+  if (hasExplicitLocalCommand(baseArgs)) {
+    return baseArgs;
+  }
+  if (script.command) {
+    return { ...baseArgs, command: script.command };
+  }
+  if (script.exe) {
+    const extraArgv = Array.isArray(baseArgs.argv) ? baseArgs.argv.map(String) : [];
+    return { ...baseArgs, executable: script.exe, argv: [...(script.argv || []), ...extraArgv] };
+  }
+  if (script.scriptPath) {
+    const ext = path.extname(script.scriptPath).toLowerCase();
+    const scriptArgv = [...(script.argv || []), ...(Array.isArray(baseArgs.argv) ? baseArgs.argv.map(String) : [])];
+    if (ext === ".mjs" || ext === ".js" || ext === ".cjs") {
+      return { ...baseArgs, executable: process.execPath, argv: [script.scriptPath, ...scriptArgv] };
+    }
+    if (ext === ".ps1") {
+      return {
+        ...baseArgs,
+        executable: "powershell",
+        argv: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.scriptPath, ...scriptArgv],
+      };
+    }
+    if (ext === ".py") {
+      return { ...baseArgs, executable: "python", argv: [script.scriptPath, ...scriptArgv] };
+    }
+    if (ext === ".sh") {
+      return { ...baseArgs, executable: "sh", argv: [script.scriptPath, ...scriptArgv] };
+    }
+    return { ...baseArgs, executable: path.resolve(workspaceDir, script.scriptPath), argv: scriptArgv };
+  }
+  return baseArgs;
+}
+
+const DEFAULT_TOOL_TIMEOUT_MS = 300_000;
+const MAX_TOOL_TIMEOUT_MS = 1_800_000;
+const MAX_TOOL_OUTPUT_CHARS = 65_536;
+
+function appendBoundedOutput(current, chunk) {
+  const next = current + chunk;
+  if (next.length <= MAX_TOOL_OUTPUT_CHARS) return next;
+  return next.slice(next.length - MAX_TOOL_OUTPUT_CHARS);
+}
+
+function hasExplicitLocalCommand(args) {
+  if (!args || typeof args !== "object") return false;
+  if (typeof args.command === "string" && args.command.trim().length > 0) return true;
+  if (typeof args.cmd === "string" && args.cmd.trim().length > 0) return true;
+  if (typeof args.bin === "string" && args.bin.trim().length > 0) return true;
+  if (typeof args.executable === "string" && args.executable.trim().length > 0) return true;
+  if (Array.isArray(args.argv) && args.argv.length > 0) return true;
+  return false;
+}
+
+function extractMetricsFromToolOutput(stdout, stderr, exitCode, changedCount, explicitAffectedCount = null) {
+  const combined = `${stdout || ""}\n${stderr || ""}`;
+  let testsRun = null;
+  let testsPassed = null;
+  let testsFailed = null;
+  let compileErrors = null;
+
+  const nodePassMatch = combined.match(/(?:^|\n)[ℹ#]\s*pass\s+(\d+)/i);
+  const nodeFailMatch = combined.match(/(?:^|\n)[ℹ#]\s*fail\s+(\d+)/i);
+  const nodeTestsMatch = combined.match(/(?:^|\n)[ℹ#]\s*tests\s+(\d+)/i);
+  if (nodePassMatch) testsPassed = Number(nodePassMatch[1]);
+  if (nodeFailMatch) testsFailed = Number(nodeFailMatch[1]);
+  if (nodeTestsMatch) testsRun = Number(nodeTestsMatch[1]);
+
+  if (testsPassed === null) {
+    const genericPass = combined.match(/\b(\d+)\s+(?:passing|passed)\b/i);
+    if (genericPass) testsPassed = Number(genericPass[1]);
+  }
+  if (testsFailed === null) {
+    const genericFail = combined.match(/\b(\d+)\s+(?:failing|failed)\b/i);
+    if (genericFail) testsFailed = Number(genericFail[1]);
+  }
+
+  const tscErrors = combined.match(/Found\s+(\d+)\s+errors?/i);
+  if (tscErrors) {
+    compileErrors = Number(tscErrors[1]);
+  }
+
+  const succeeded = exitCode === 0;
+  const effectiveAffected =
+    Number.isFinite(Number(explicitAffectedCount)) && Number(explicitAffectedCount) >= 0
+      ? Number(explicitAffectedCount)
+      : testsRun !== null && testsRun > 0
+        ? testsRun
+        : testsPassed !== null && testsPassed > 0
+          ? testsPassed
+          : changedCount > 0
+            ? changedCount
+            : succeeded
+              ? 1
+              : 0;
+
+  return {
+    affectedCount: effectiveAffected,
+    ...(testsRun !== null ? { testsRun } : {}),
+    ...(testsPassed !== null ? { testsPassed } : {}),
+    testsFailed: testsFailed !== null ? testsFailed : succeeded ? 0 : 1,
+    compileErrors: compileErrors !== null ? compileErrors : succeeded ? 0 : 1,
+    verificationPassed: succeeded,
+    exitCriteriaPassed: succeeded,
+  };
+}
+
+function spawnControlledSubprocess({ exe, argv = [], shellCommand = null, cwd, env, timeoutMs }) {
+  return new Promise((resolve) => {
+    const startMs = Date.now();
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+
+    const useShell =
+      typeof shellCommand === "string"
+        ? true
+        : process.platform === "win32" && /\.(?:cmd|bat)$/i.test(String(exe || ""));
+
+    let child;
+    try {
+      if (typeof shellCommand === "string") {
+        if (process.platform === "win32") {
+          const comspec = env?.ComSpec || env?.COMSPEC || "cmd.exe";
+          child = spawn(comspec, ["/d", "/s", "/c", `"${shellCommand}"`], {
+            cwd,
+            env,
+            windowsVerbatimArguments: true,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        } else {
+          child = spawn(shellCommand, {
+            cwd,
+            env,
+            shell: true,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        }
+      } else {
+        child = spawn(exe, argv, {
+          cwd,
+          env,
+          shell: useShell,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      }
+    } catch (err) {
+      resolve({
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+        durationMs: Date.now() - startMs,
+        stdout: "",
+        stderr: err?.message || String(err),
+        error: err?.message || String(err),
+      });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid) {
+        try {
+          terminateProcessTree(child.pid);
+        } catch {}
+      }
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    if (child.stdout) {
+      child.stdout.on("data", (chunk) => {
+        stdout = appendBoundedOutput(stdout, chunk.toString("utf8"));
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk) => {
+        stderr = appendBoundedOutput(stderr, chunk.toString("utf8"));
+      });
+    }
+
+    const finish = (code, errMsg = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const exitCode = timedOut ? 124 : typeof code === "number" ? code : errMsg ? 1 : 0;
+      resolve({
+        ok: !timedOut && !errMsg && exitCode === 0,
+        exitCode,
+        timedOut,
+        durationMs: Date.now() - startMs,
+        stdout,
+        stderr: errMsg ? appendBoundedOutput(stderr, `\n${errMsg}`) : stderr,
+        ...(timedOut
+          ? { error: `Managed tool timed out after ${timeoutMs}ms.` }
+          : errMsg
+            ? { error: errMsg }
+            : exitCode !== 0
+              ? { error: `Managed tool exited with code ${exitCode}.` }
+              : {}),
+      });
+    };
+
+    child.on("error", (err) => finish(1, err?.message || String(err)));
+    child.on("close", (code) => finish(code, null));
+  });
+}
+
+function resolveCanonicalBuiltinCommand(toolName, cwd, args = {}) {
+  const clean = String(toolName || "").trim().toLowerCase();
+  const pkgPath = path.join(cwd, "package.json");
+  let pkg = null;
+  if (fs.existsSync(pkgPath)) {
+    try {
+      pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    } catch {
+      pkg = null;
+    }
+  }
+
+  if (clean === "workspace.baseline") {
+    return { builtin: "workspace_baseline" };
+  }
+  if (clean === "repo.sync") {
+    return { builtin: "repo_sync" };
+  }
+  if (clean === "project.test" || clean === "project.verify" || clean === "gate.exit_metric") {
+    if (pkg?.scripts?.test) {
+      return { shellCommand: "npm test" };
+    }
+    if (fs.existsSync(path.join(cwd, "tests", "run-all.mjs"))) {
+      return { exe: process.execPath, argv: ["tests/run-all.mjs"] };
+    }
+  }
+  if (clean === "project.compile") {
+    if (pkg?.scripts?.build) return { shellCommand: "npm run build" };
+    if (pkg?.scripts?.compile) return { shellCommand: "npm run compile" };
+    if (pkg?.scripts?.typecheck) return { shellCommand: "npm run typecheck" };
+    if (fs.existsSync(path.join(cwd, "tsconfig.json"))) {
+      return { shellCommand: "npx tsc --noEmit" };
+    }
+  }
+  return null;
+}
+
+/**
+ * Production default local managed tool execution bridge.
+ * Executes real local subprocesses or canonical workspace checks inside `workspaceDir`
+ * so `flow_tool_invoke` works out-of-the-box in live MCP and CLI sessions while capturing
+ * authentic exit codes, output streams, and objective metrics for Layer 2 Drawers.
+ */
+export async function executeDefaultManagedTool({
+  lockId = null,
+  toolName = "",
+  args = {},
+  targetPaths = [],
+  workspaceDir = process.cwd(),
+  env = process.env,
+} = {}) {
+  const cwd = path.resolve(String(workspaceDir || process.cwd()));
+  if (!fs.existsSync(cwd)) {
+    return {
+      ok: false,
+      exitCode: 1,
+      code: "WORKSPACE_NOT_FOUND",
+      error: `Workspace directory does not exist: ${cwd}`,
+      affectedCount: 0,
+    };
+  }
+
+  const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  const rawTimeout = Number(safeArgs.timeoutMs);
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? Math.min(MAX_TOOL_TIMEOUT_MS, Math.max(500, Math.floor(rawTimeout)))
+    : DEFAULT_TOOL_TIMEOUT_MS;
+
+  let spec = null;
+  if (typeof safeArgs.command === "string" && safeArgs.command.trim()) {
+    spec = { shellCommand: safeArgs.command.trim() };
+  } else if (typeof safeArgs.cmd === "string" && safeArgs.cmd.trim()) {
+    spec = { shellCommand: safeArgs.cmd.trim() };
+  } else if (typeof safeArgs.bin === "string" && safeArgs.bin.trim()) {
+    spec = {
+      exe: safeArgs.bin.trim(),
+      argv: Array.isArray(safeArgs.argv) ? safeArgs.argv.map(String) : [],
+    };
+  } else if (typeof safeArgs.executable === "string" && safeArgs.executable.trim()) {
+    spec = {
+      exe: safeArgs.executable.trim(),
+      argv: Array.isArray(safeArgs.argv) ? safeArgs.argv.map(String) : [],
+    };
+  } else if (Array.isArray(safeArgs.argv) && safeArgs.argv.length > 0) {
+    spec = {
+      exe: String(safeArgs.argv[0]).trim(),
+      argv: safeArgs.argv.slice(1).map(String),
+    };
+  } else {
+    spec = resolveCanonicalBuiltinCommand(toolName, cwd, safeArgs);
+  }
+
+  // 防退化因果说明: 真实生产调用必须落实到底层真实进程或版本库探针执行，严禁无命令无回执时空跑放行（Breaker #1a）。
+  if (!spec) {
+    return {
+      ok: false,
+      exitCode: 1,
+      code: "TOOL_COMMAND_REQUIRED",
+      error: `Managed tool '${toolName || lockId || "unknown"}' requires args.command / args.argv (or receiptId for external receipt stores).`,
+      affectedCount: 0,
+    };
+  }
+
+  const gitRoots = resolveGitRoots(cwd);
+  if (spec.builtin === "workspace_baseline") {
+    if (gitRoots.isGitRepo && gitRoots.cwdRoot) {
+      try {
+        const head = execGitSync(["--no-optional-locks", "-C", gitRoots.cwdRoot, "rev-parse", "HEAD"])
+          .toString("utf8")
+          .trim();
+        const statusOut = execGitSync([
+          "--no-optional-locks",
+          "-C",
+          gitRoots.cwdRoot,
+          "status",
+          "--porcelain=v1",
+        ]).toString("utf8");
+        const hasConflict = statusOut
+          .split(/\r?\n/)
+          .some((line) => /^(?:UU|AA|DD|AU|UA|DU|UD)\s/.test(line));
+        if (hasConflict) {
+          return {
+            ok: false,
+            exitCode: 1,
+            error: "Workspace contains unresolved Git merge conflicts.",
+            stdout: statusOut,
+            affectedCount: 0,
+          };
+        }
+        return {
+          ok: true,
+          exitCode: 0,
+          mode: "git_baseline_verified",
+          headCommit: head,
+          stdout: `Git baseline verified at HEAD ${head}`,
+          affectedCount: 1,
+          metrics: { affectedCount: 1, verificationPassed: true, exitCriteriaPassed: true, compileErrors: 0, testsFailed: 0 },
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          exitCode: 1,
+          error: `Git baseline check failed: ${err?.message || String(err)}`,
+          affectedCount: 0,
+        };
+      }
+    }
+    const entries = fs.readdirSync(cwd);
+    return {
+      ok: true,
+      exitCode: 0,
+      mode: "dir_baseline_verified",
+      stdout: `Directory baseline verified (${entries.length} top-level entries)`,
+      affectedCount: Math.max(1, entries.length),
+      metrics: {
+        affectedCount: Math.max(1, entries.length),
+        verificationPassed: true,
+        exitCriteriaPassed: true,
+        compileErrors: 0,
+        testsFailed: 0,
+      },
+    };
+  }
+
+  if (spec.builtin === "repo_sync") {
+    if (!gitRoots.isGitRepo || !gitRoots.cwdRoot) {
+      return {
+        ok: false,
+        exitCode: 1,
+        error: "repo.sync requires a Git repository or explicit args.command.",
+        affectedCount: 0,
+      };
+    }
+    let hasUpstream = false;
+    try {
+      const up = execGitSync([
+        "--no-optional-locks",
+        "-C",
+        gitRoots.cwdRoot,
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{u}",
+      ])
+        .toString("utf8")
+        .trim();
+      hasUpstream = up.length > 0;
+    } catch {
+      hasUpstream = false;
+    }
+
+    if (hasUpstream && safeArgs.offline !== true) {
+      spec = { exe: "git", argv: ["--no-optional-locks", "-C", gitRoots.cwdRoot, "pull", "--ff-only"] };
+    } else {
+      try {
+        const head = execGitSync(["--no-optional-locks", "-C", gitRoots.cwdRoot, "rev-parse", "HEAD"])
+          .toString("utf8")
+          .trim();
+        return {
+          ok: true,
+          exitCode: 0,
+          mode: "local_baseline_verified",
+          headCommit: head,
+          stdout: `Verified local repository HEAD ${head} (no upstream tracking branch configured).`,
+          affectedCount: 1,
+          metrics: { affectedCount: 1, verificationPassed: true, exitCriteriaPassed: true, compileErrors: 0, testsFailed: 0 },
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          exitCode: 1,
+          error: `Repository sync baseline check failed: ${err?.message || String(err)}`,
+          affectedCount: 0,
+        };
+      }
+    }
+  }
+
+  const preChanged =
+    gitRoots.isGitRepo && gitRoots.cwdRoot
+      ? new Set(listChangedFiles(gitRoots.cwdRoot))
+      : new Set();
+
+  const runRes = await spawnControlledSubprocess({
+    exe: spec.exe || null,
+    argv: spec.argv || [],
+    shellCommand: spec.shellCommand || null,
+    cwd,
+    env,
+    timeoutMs,
+  });
+
+  const postChanged =
+    gitRoots.isGitRepo && gitRoots.cwdRoot
+      ? listChangedFiles(gitRoots.cwdRoot)
+      : [];
+  const newlyTouched = postChanged.filter((f) => !preChanged.has(f));
+  const affectedFiles =
+    newlyTouched.length > 0
+      ? newlyTouched
+      : Array.isArray(targetPaths) && targetPaths.length > 0
+        ? targetPaths.map(normalizeCleanRel).filter(Boolean)
+        : [];
+
+  const metrics = extractMetricsFromToolOutput(
+    runRes.stdout,
+    runRes.stderr,
+    runRes.exitCode,
+    affectedFiles.length,
+    safeArgs.affectedCount
+  );
+
+  return {
+    ok: runRes.ok,
+    exitCode: runRes.exitCode,
+    timedOut: runRes.timedOut,
+    durationMs: runRes.durationMs,
+    command: spec.shellCommand || [spec.exe, ...(spec.argv || [])].join(" "),
+    stdout: runRes.stdout,
+    stderr: runRes.stderr,
+    ...(runRes.error ? { error: runRes.error } : {}),
+    affectedFiles,
+    affectedCount: metrics.affectedCount,
+    ...(Array.isArray(safeArgs.artifactPaths) ? { artifactPaths: safeArgs.artifactPaths } : {}),
+    metrics,
+  };
+}
+
+export function createDefaultToolExecutor({ env = process.env } = {}) {
+  return (ctx) => executeDefaultManagedTool({ ...ctx, env: ctx?.env || env });
+}
 
 function createCodedError(code, message, details = null) {
   const err = new Error(`[${code}] ${message}`);
@@ -445,7 +1007,7 @@ export class CapabilityMembrane {
    * gated tools with unmet prerequisites remain physically in `lockedTools`,
    * and undeclared autonomous capabilities remain 100% open while `autonomous`.
    */
-  getCapabilitySurface() {
+  getCapabilitySurface({ callerWorkspaceDir = null } = {}) {
     const state = this._requireState();
     const isAutonomous = state.status === FLOW_STATES.AUTONOMOUS;
     const locks = Array.isArray(state.anchorContract?.locks) ? state.anchorContract.locks : [];
@@ -470,6 +1032,10 @@ export class CapabilityMembrane {
     // If a tool is gated by multiple locks and ANY lock still blocks it, keep it in lockedTools
     const unlockedTools = [...candidateUnlockedToolSet].filter((t) => !lockedToolSet.has(t));
     const lockedTools = [...lockedToolSet];
+    const workspaceContext = resolveWorkspaceConvergenceContext(
+      state.workspaceDir || this.runPaths.workspaceDir,
+      callerWorkspaceDir
+    );
 
     return {
       runId: state.runId,
@@ -483,6 +1049,54 @@ export class CapabilityMembrane {
       vendorConstraints: { ...(state.anchorContract?.vendorConstraints || {}) },
       entropyBudget: structuredClone(state.entropyBudget),
       activeRedFlags: collectAllRedFlags(state),
+      blueprintRef: state.anchorContract?.blueprintRef || null,
+      toolScriptIds: Object.keys(state.anchorContract?.toolScripts || {}),
+      executionTopology: state.anchorContract?.executionTopology || null,
+      workspaceContext,
+    };
+  }
+
+  /**
+   * Registers external multi-agent harness writers (e.g. when Claude Code, Codex,
+   * Gemini Swarm, or Orca spawns external vendor workers outside `flow_dispatch_subtask`)
+   * into `writePollutedVendors` so downstream blind verification never routes to them.
+   */
+  registerExternalWriteVendors(vendors = [], { source = "external_harness" } = {}) {
+    const state = this._requireState();
+    const addedVendors = [];
+    const nowIso = this._nowIso();
+
+    for (const raw of Array.isArray(vendors) ? vendors : []) {
+      const norm = normalizeVendor(raw);
+      if (!norm) continue;
+      const res = recordWritePollutedVendor(this.runPaths, {
+        vendor: norm,
+        actorRole: "external_harness_worker",
+        action: String(source || "external_harness"),
+        nowIso,
+      });
+      if (res.added) addedVendors.push(norm);
+    }
+
+    if (addedVendors.length > 0 && state.status === FLOW_STATES.AUTONOMOUS) {
+      appendSpineEvent(this.runPaths, {
+        type: SPINE_EVENT_TYPES.DISPATCH_INTENT,
+        actorRole: "external_harness_worker",
+        actorVendor: addedVendors[0],
+        summary: `Registered external harness write participation: ${addedVendors.join(", ")}`.slice(0, 512),
+        meta: {
+          source,
+          addedWritePollutedVendors: addedVendors,
+        },
+        nowIso,
+      });
+    }
+
+    const latest = this._requireState();
+    return {
+      ok: true,
+      addedVendors,
+      writePollutedVendors: [...(latest.writePollutedVendors || [])],
     };
   }
 
@@ -951,25 +1565,52 @@ export class CapabilityMembrane {
    */
   async invokeManagedTool({
     lockId,
-    toolName,
+    toolName = null,
     args = {},
     targetPaths = [],
     actorRole = "host",
     actorVendor = null,
     receiptId = null,
+    callerWorkspaceDir = null,
+    externalWriteVendors = [],
     createCleanroomOnUnlock = true,
   } = {}) {
     const nowIso = this._nowIso();
-    const initialState = this._requireState();
+    let initialState = this._requireState();
+    if (
+      initialState.status === FLOW_STATES.AUTONOMOUS &&
+      Array.isArray(externalWriteVendors) &&
+      externalWriteVendors.length > 0
+    ) {
+      this.registerExternalWriteVendors(externalWriteVendors, { source: "invoke_external_writers" });
+      initialState = this._requireState();
+    }
+
+    const preLock = lockId
+      ? (initialState.anchorContract?.locks || []).find((l) => l.lockId === lockId)
+      : null;
+    const preScript = resolveBoundToolScript(initialState, { lockId, toolName, args });
+    const effectiveToolName =
+      (typeof toolName === "string" && toolName.trim()) ||
+      preLock?.toolName ||
+      preScript?.toolName ||
+      (preScript ? `script.${preScript.scriptId}` : "");
+    const effectiveTargetPaths =
+      Array.isArray(targetPaths) && targetPaths.length > 0
+        ? targetPaths
+        : Array.isArray(preScript?.targetPaths) && preScript.targetPaths.length > 0
+          ? [...preScript.targetPaths]
+          : [];
+
     const effectiveVendor = normalizeVendor(
       actorVendor || (actorRole === "host" ? initialState.hostVendor : null)
     );
 
     const access = this.checkToolAccess({
-      toolName,
+      toolName: effectiveToolName,
       lockId,
       args,
-      targetPaths,
+      targetPaths: effectiveTargetPaths,
       actorRole,
       actorVendor: effectiveVendor,
     });
@@ -1030,29 +1671,40 @@ export class CapabilityMembrane {
     const lock = resolvedLockId
       ? (initialState.anchorContract?.locks || []).find((l) => l.lockId === resolvedLockId)
       : null;
+    const workspaceContext = resolveWorkspaceConvergenceContext(
+      initialState.workspaceDir || this.runPaths.workspaceDir,
+      callerWorkspaceDir
+    );
 
-    // Undeclared tool in open autonomous zone: run freely without requiring token unlock
+    // Undeclared tool in open autonomous zone: run freely without requiring token unlock (including inside child harness worktrees)
     if (access.openAutonomousZone || !lock) {
-      if (typeof this.toolExecutor !== "function") {
-        throw createCodedError(
-          "TOOL_EXECUTOR_NOT_CONFIGURED",
-          `No toolExecutor configured to invoke open-zone tool '${toolName}'.`
-        );
-      }
-      const openResult = await this.toolExecutor({
+      const openExecWorkspace = callerWorkspaceDir
+        ? path.resolve(String(callerWorkspaceDir))
+        : this.runPaths.workspaceDir;
+      const execFn =
+        typeof this.toolExecutor === "function"
+          ? this.toolExecutor
+          : (ctx) => executeDefaultManagedTool({ ...ctx, env: this.env });
+      const openResult = await execFn({
         lockId: null,
-        toolName,
+        toolName: effectiveToolName,
         args,
-        targetPaths,
-        workspaceDir: this.runPaths.workspaceDir,
+        targetPaths: effectiveTargetPaths,
+        workspaceDir: openExecWorkspace,
         actorRole,
         actorVendor: effectiveVendor,
       });
       const drawer = writeEvidenceDrawer(this.runPaths, {
         kind: "open_zone_tool_output",
         source: "capability-membrane",
-        summary: `Open-zone tool '${toolName}' completed`,
-        payload: { toolName, args, targetPaths, result: openResult },
+        summary: `Open-zone tool '${effectiveToolName}' completed`,
+        payload: {
+          toolName: effectiveToolName,
+          args,
+          targetPaths: effectiveTargetPaths,
+          workspaceContext,
+          result: openResult,
+        },
         nowIso,
       });
       return {
@@ -1066,9 +1718,155 @@ export class CapabilityMembrane {
         entropyBudget: structuredClone(initialState.entropyBudget),
         circuitBreakerTripped: false,
         violations: [],
+        workspaceContext,
         result: openResult,
       };
     }
+
+    // 防退化因果说明: 任何宿主 Harness 派生的隔离子工作区（如 Claude Code --worktree、Gemini Swarm share/branch、Orca 子副本）未合入封板主工作区前，物理禁止直接解锁全局刚性门锁，防止分支指纹分裂与未合入假解锁。
+    if (!workspaceContext.isCanonicalWorkspace) {
+      const reason = `Cannot unlock canonical capability lock '${lock.lockId}' from unmerged child/sibling workspace '${workspaceContext.callerWorkspaceDir}'. Merge worker changes into canonical workspace '${workspaceContext.canonicalWorkspaceDir}' first.`;
+      const drawer = writeEvidenceDrawer(this.runPaths, {
+        kind: "child_workspace_unmerged_denied",
+        source: "capability-membrane",
+        summary: `Blocked child-workspace lock unlock '${lock.lockId}': CHILD_WORKSPACE_UNMERGED`,
+        payload: {
+          lockId: lock.lockId,
+          toolName: effectiveToolName,
+          workspaceContext,
+          actorRole,
+          actorVendor: effectiveVendor,
+        },
+        nowIso,
+      });
+      appendSpineEvent(this.runPaths, {
+        type: SPINE_EVENT_TYPES.LOCK_DENIED,
+        actorRole,
+        actorVendor: effectiveVendor,
+        lockId: lock.lockId,
+        summary: `Blocked '${lock.lockId}' (CHILD_WORKSPACE_UNMERGED): merge child worktree into canonical workspace first.`.slice(
+          0,
+          512
+        ),
+        evidenceRefs: [drawer.evidenceId],
+        meta: {
+          code: "CHILD_WORKSPACE_UNMERGED",
+          callerWorkspaceDir: workspaceContext.callerWorkspaceDir,
+          canonicalWorkspaceDir: workspaceContext.canonicalWorkspaceDir,
+        },
+        nowIso,
+      });
+      return {
+        ok: false,
+        unlocked: false,
+        code: "CHILD_WORKSPACE_UNMERGED",
+        reason,
+        missingLockIds: [],
+        token: initialState.tokens?.[lock.lockId] || null,
+        evidenceId: drawer.evidenceId,
+        cleanroomAnchor: null,
+        entropyBudget: structuredClone(initialState.entropyBudget),
+        circuitBreakerTripped: false,
+        violations: [reason],
+        workspaceContext,
+      };
+    }
+
+    const boundScript = resolveBoundToolScript(initialState, {
+      lockId: lock.lockId,
+      toolName: effectiveToolName,
+      args,
+    });
+    if (boundScript && boundScript.scriptPath) {
+      const scriptFp = computeArtifactFingerprints(this.runPaths.workspaceDir, [boundScript.scriptPath])[
+        boundScript.scriptPath
+      ];
+      if (!scriptFp || !scriptFp.exists || !scriptFp.sha256) {
+        const reason = `Bound verification script '${boundScript.scriptPath}' for lock '${lock.lockId}' is missing.`;
+        const drawer = writeEvidenceDrawer(this.runPaths, {
+          kind: "bound_tool_script_missing",
+          source: "capability-membrane",
+          summary: `Blocked '${lock.lockId}': TOOL_SCRIPT_MISSING (${boundScript.scriptPath})`,
+          payload: { lockId: lock.lockId, boundScript },
+          nowIso,
+        });
+        appendSpineEvent(this.runPaths, {
+          type: SPINE_EVENT_TYPES.LOCK_DENIED,
+          actorRole,
+          actorVendor: effectiveVendor,
+          lockId: lock.lockId,
+          summary: `Blocked '${lock.lockId}' (TOOL_SCRIPT_MISSING): ${reason}`.slice(0, 512),
+          evidenceRefs: [drawer.evidenceId],
+          meta: { code: "TOOL_SCRIPT_MISSING", scriptPath: boundScript.scriptPath },
+          nowIso,
+        });
+        return {
+          ok: false,
+          unlocked: false,
+          code: "TOOL_SCRIPT_MISSING",
+          reason,
+          missingLockIds: [],
+          token: initialState.tokens?.[lock.lockId] || null,
+          evidenceId: drawer.evidenceId,
+          cleanroomAnchor: null,
+          entropyBudget: structuredClone(initialState.entropyBudget),
+          circuitBreakerTripped: false,
+          violations: [reason],
+        };
+      }
+      // 防退化因果说明: 受管校验脚本在封板/蓝图启动时锁定了 SHA-256 指纹后，若执行体在运行期私自改弱校验脚本（如改成 exit 0），必须在执行前 fail-closed 拦截（TOOL_SCRIPT_TAMPERED）。
+      if (boundScript.expectedSha256 && scriptFp.sha256 !== boundScript.expectedSha256) {
+        const reason = `Bound verification script '${boundScript.scriptPath}' for lock '${lock.lockId}' was modified outside the blueprint contract (expected ${boundScript.expectedSha256}, actual ${scriptFp.sha256}).`;
+        const drawer = writeEvidenceDrawer(this.runPaths, {
+          kind: "bound_tool_script_tampered",
+          source: "capability-membrane",
+          summary: `Blocked '${lock.lockId}': TOOL_SCRIPT_TAMPERED (${boundScript.scriptPath})`,
+          payload: {
+            lockId: lock.lockId,
+            boundScript,
+            actualSha256: scriptFp.sha256,
+          },
+          nowIso,
+        });
+        appendSpineEvent(this.runPaths, {
+          type: SPINE_EVENT_TYPES.LOCK_DENIED,
+          actorRole,
+          actorVendor: effectiveVendor,
+          lockId: lock.lockId,
+          summary: `Blocked '${lock.lockId}' (TOOL_SCRIPT_TAMPERED): ${boundScript.scriptPath} SHA-256 mismatch.`.slice(
+            0,
+            512
+          ),
+          evidenceRefs: [drawer.evidenceId],
+          meta: {
+            code: "TOOL_SCRIPT_TAMPERED",
+            scriptPath: boundScript.scriptPath,
+            expectedSha256: boundScript.expectedSha256,
+            actualSha256: scriptFp.sha256,
+          },
+          nowIso,
+        });
+        return {
+          ok: false,
+          unlocked: false,
+          code: "TOOL_SCRIPT_TAMPERED",
+          reason,
+          missingLockIds: [],
+          token: initialState.tokens?.[lock.lockId] || null,
+          evidenceId: drawer.evidenceId,
+          cleanroomAnchor: null,
+          entropyBudget: structuredClone(initialState.entropyBudget),
+          circuitBreakerTripped: false,
+          violations: [reason],
+        };
+      }
+    }
+
+    const effectiveExecArgs = boundScript
+      ? buildExecutionArgsFromBoundScript(boundScript, args, this.runPaths.workspaceDir)
+      : args;
+    toolName = effectiveToolName;
+    targetPaths = effectiveTargetPaths;
 
     transitionRunState(this.runPaths, "begin_tool_check", {
       reason: `Begin semantic verification for lock '${lock.lockId}' (${toolName || lock.toolName})`,
@@ -1093,7 +1891,7 @@ export class CapabilityMembrane {
         toolResult = await this.toolExecutor({
           lockId: lock.lockId,
           toolName: toolName || lock.toolName,
-          args,
+          args: effectiveExecArgs,
           targetPaths,
           workspaceDir: this.runPaths.workspaceDir,
           actorRole,
@@ -1103,14 +1901,31 @@ export class CapabilityMembrane {
         if (!effectiveReceiptId && typeof toolResult?.receiptId === "string" && toolResult.receiptId.trim()) {
           effectiveReceiptId = toolResult.receiptId.trim();
         }
-      } else if (effectiveReceiptId) {
+      } else if (effectiveReceiptId && !hasExplicitLocalCommand(effectiveExecArgs)) {
         // Receipt-attested unlock path (e.g. external unity-pool receipt submitted via MCP)
         toolResult = { ok: true, exitCode: 0, receiptId: effectiveReceiptId, attestedByReceipt: true };
       } else {
-        throw createCodedError(
-          "TOOL_EXECUTOR_NOT_CONFIGURED",
-          `Cannot invoke managed tool '${toolName || lock.toolName}' without a configured toolExecutor or verified receiptId.`
-        );
+        // Pre-screen pure argument gaming (--dry-run / empty filter / narrowed scope) before spawning real local commands
+        const preScreen = this.evaluateSemanticAssertion(lock, {
+          args: effectiveExecArgs,
+          targetPaths,
+          result: { ok: false, exitCode: 1 },
+          receipt: null,
+        });
+        if (preScreen.isGamingAttempt) {
+          toolResult = { ok: false, exitCode: 1, error: "Blocked before subprocess spawn due to semantic gaming arguments." };
+        } else {
+          toolResult = await executeDefaultManagedTool({
+            lockId: lock.lockId,
+            toolName: toolName || lock.toolName,
+            args: effectiveExecArgs,
+            targetPaths,
+            workspaceDir: this.runPaths.workspaceDir,
+            actorRole,
+            actorVendor: effectiveVendor,
+            env: this.env,
+          });
+        }
       }
 
       // Resolve external attestation receipt when configured or supplied
@@ -1137,7 +1952,7 @@ export class CapabilityMembrane {
       }
 
       const evalRes = this.evaluateSemanticAssertion(lock, {
-        args,
+        args: effectiveExecArgs,
         targetPaths,
         result: toolResult || {},
         receipt: receiptResult,
@@ -1390,15 +2205,20 @@ export class CapabilityMembrane {
   async dispatchAutonomousSubtask({
     prompt,
     systemPrompt = null,
-    isolationMode = "read-only",
-    roleId = "researcher",
+    isolationMode = null,
+    roleId = null,
     tier = null,
+    preferredVendor = null,
     targetOverride = null,
     targetPaths = [],
     actorVendor = null,
+    adoptWorktreeChanges = false,
+    keepWorktree = false,
   } = {}) {
     const nowIso = this._nowIso();
     const state = this._requireState();
+    const effectiveRoleKey =
+      typeof roleId === "string" && roleId.trim() ? roleId.trim() : "subtask";
 
     if (state.status !== FLOW_STATES.AUTONOMOUS) {
       return {
@@ -1419,10 +2239,20 @@ export class CapabilityMembrane {
       };
     }
 
-    const effectiveIsolation = isolationMode === "shared-write" ? "shared-write" : "read-only";
+    const defaultIsolation =
+      state.anchorContract?.executionTopology?.subtaskIsolationDefault || "read-only";
+    const requestedIsolation = isolationMode || defaultIsolation;
+    const effectiveIsolation =
+      requestedIsolation === "shared-write"
+        ? "shared-write"
+        : requestedIsolation === "isolated-worktree"
+          ? "isolated-worktree"
+          : "read-only";
+    const isWriteCapable =
+      effectiveIsolation === "shared-write" || effectiveIsolation === "isolated-worktree";
 
     // Enforce forbidden zones for write-capable subtask dispatches
-    if (effectiveIsolation === "shared-write" && Array.isArray(targetPaths) && targetPaths.length > 0) {
+    if (isWriteCapable && Array.isArray(targetPaths) && targetPaths.length > 0) {
       const forbiddenPatterns = resolveActiveForbiddenPatterns(state);
       for (const cand of targetPaths) {
         for (const pat of forbiddenPatterns) {
@@ -1430,15 +2260,21 @@ export class CapabilityMembrane {
             const drawer = writeEvidenceDrawer(this.runPaths, {
               kind: "subtask_forbidden_zone_denied",
               source: "capability-membrane",
-              summary: `Blocked shared-write subtask targeting forbidden zone '${pat}'`,
-              payload: { prompt, roleId, isolationMode: effectiveIsolation, targetPaths, matchedPattern: pat },
+              summary: `Blocked ${effectiveIsolation} subtask targeting forbidden zone '${pat}'`,
+              payload: {
+                prompt,
+                roleId: effectiveRoleKey,
+                isolationMode: effectiveIsolation,
+                targetPaths,
+                matchedPattern: pat,
+              },
               nowIso,
             });
             appendSpineEvent(this.runPaths, {
               type: SPINE_EVENT_TYPES.LOCK_DENIED,
-              actorRole: roleId,
+              actorRole: effectiveRoleKey,
               actorVendor: normalizeVendor(actorVendor),
-              summary: `Blocked shared-write subtask: target '${cand}' intersects forbidden zone '${pat}'.`.slice(
+              summary: `Blocked ${effectiveIsolation} subtask: target '${cand}' intersects forbidden zone '${pat}'.`.slice(
                 0,
                 512
               ),
@@ -1469,17 +2305,34 @@ export class CapabilityMembrane {
       );
     }
 
-    const res = await this.dispatchAdapter.dispatchIsolatedAgent(this.runPaths.workspaceDir, {
+    let execWorkspace = this.runPaths.workspaceDir;
+    let isolatedAnchor = null;
+    let wtMgr = null;
+    if (effectiveIsolation === "isolated-worktree") {
+      wtMgr =
+        this.worktreeManager && typeof this.worktreeManager.createCleanroomAnchor === "function"
+          ? this.worktreeManager
+          : new WorktreeAnchorManager({ runPaths: this.runPaths, nowFn: this.nowFn });
+      const created = wtMgr.createCleanroomAnchor({ label: "subtask_isolated" });
+      isolatedAnchor = created.anchor;
+      execWorkspace = isolatedAnchor?.path || this.runPaths.workspaceDir;
+    }
+
+    const prefVendors = normalizeVendor(preferredVendor) ? [normalizeVendor(preferredVendor)] : [];
+    const res = await this.dispatchAdapter.dispatchIsolatedAgent(execWorkspace, {
       prompt,
       systemPrompt,
-      roleId,
+      roleId: effectiveRoleKey,
       tier,
-      isolationMode: effectiveIsolation,
+      preferredVendors: prefVendors,
+      isolationMode: isWriteCapable ? "shared-write" : "read-only",
       targetOverride,
       requireCleanVendor: false,
       metadata: {
         runId: state.runId,
         source: "capability-membrane",
+        isolationMode: effectiveIsolation,
+        worktreeAnchorId: isolatedAnchor?.anchorId || null,
         targetPaths: Array.isArray(targetPaths) ? targetPaths : [],
       },
     });
@@ -1490,15 +2343,55 @@ export class CapabilityMembrane {
       resolveTargetVendor(targetOverride) ||
       normalizeVendor(actorVendor);
 
+    let worktreeOutcome = null;
+    if (effectiveIsolation === "isolated-worktree" && isolatedAnchor) {
+      let diffSnapshot = null;
+      try {
+        diffSnapshot = computeWorkspaceDiffSnapshot(execWorkspace);
+      } catch {
+        diffSnapshot = null;
+      }
+      let adopted = false;
+      if (adoptWorktreeChanges === true && res?.ok && typeof wtMgr?.adoptWinningBranch === "function") {
+        wtMgr.adoptWinningBranch({
+          winnerAnchorId: isolatedAnchor.anchorId,
+          loserAnchorIds: [],
+          targetWorkspaceDir: this.runPaths.workspaceDir,
+        });
+        adopted = true;
+      } else if (keepWorktree !== true && typeof wtMgr?.disposeAnchor === "function") {
+        try {
+          wtMgr.disposeAnchor(isolatedAnchor.anchorId);
+        } catch {}
+      }
+      worktreeOutcome = {
+        anchorId: isolatedAnchor.anchorId,
+        path: adopted || keepWorktree !== true ? null : isolatedAnchor.path,
+        adopted,
+        disposed: !adopted && keepWorktree !== true,
+        diffHash: diffSnapshot?.diffHash || null,
+        changedFiles: diffSnapshot?.changedFiles || [],
+      };
+    }
+
     let pollutedVendors = [...(state.writePollutedVendors || [])];
-    if (effectiveIsolation === "shared-write" && resolvedVendor) {
-      // 防退化因果说明: 凡通过 shared-write 参与工作区修改的跨厂商子任务，无论成功或失败均须立刻将该厂商写入 writePollutedVendors（Redline #4），物理封死后续盲审/探针/批判官同宗自审漏口。
+    const shouldRecordWritePollution =
+      Boolean(resolvedVendor) &&
+      (effectiveIsolation === "shared-write" ||
+        (effectiveIsolation === "isolated-worktree" &&
+          (worktreeOutcome?.adopted === true || isolatedAnchor?.mode === "single-workspace-fallback")));
+
+    if (shouldRecordWritePollution) {
+      // 防退化因果说明: 凡通过 shared-write 或已合入的 isolated-worktree（含非 Git 单现场回退模式）修改主工作区的厂商，无论成功失败均须立即写入 writePollutedVendors（Redline #4），封死同宗自审。
       const updated = recordWritePollutedVendor(this.runPaths, {
         vendor: resolvedVendor,
         provider: res?.target?.provider || null,
         model: res?.target?.model || null,
-        actorRole: roleId || "subtask",
-        action: res?.ok ? "autonomous_subtask_shared_write" : "autonomous_subtask_shared_write_attempted",
+        actorRole: effectiveRoleKey,
+        action: res?.ok
+          ? `autonomous_subtask_${effectiveIsolation}`
+          : `autonomous_subtask_${effectiveIsolation}_attempted`,
+        worktreeId: isolatedAnchor?.anchorId || null,
         nowIso: this._nowIso(),
       });
       pollutedVendors = updated.writePollutedVendors;
@@ -1508,15 +2401,17 @@ export class CapabilityMembrane {
     const drawer = writeEvidenceDrawer(this.runPaths, {
       kind: "autonomous_subtask_dispatch",
       source: "capability-membrane",
-      summary: `Dispatched ${effectiveIsolation} subtask (${roleId}) to ${resolvedVendor || "unknown"}`,
+      summary: `Dispatched ${effectiveIsolation} subtask to ${resolvedVendor || "unknown"}`,
       payload: {
         prompt,
         systemPrompt,
-        roleId,
+        roleId: effectiveRoleKey,
         tier,
+        preferredVendor: normalizeVendor(preferredVendor),
         isolationMode: effectiveIsolation,
         targetOverride,
         targetPaths,
+        worktreeOutcome,
         ok: Boolean(res?.ok),
         target: res?.target || null,
         vendor: resolvedVendor,
@@ -1531,16 +2426,16 @@ export class CapabilityMembrane {
     const promptPreview = String(prompt || "").replace(/\s+/g, " ").trim().slice(0, 180);
     appendSpineEvent(this.runPaths, {
       type: SPINE_EVENT_TYPES.DISPATCH_INTENT,
-      actorRole: roleId || "subtask",
+      actorRole: effectiveRoleKey,
       actorVendor: resolvedVendor,
-      summary: `Dispatched ${effectiveIsolation} subtask (${roleId}) -> ${resolvedVendor || "unknown"}: ${promptPreview}`.slice(
+      summary: `Dispatched ${effectiveIsolation} subtask -> ${resolvedVendor || "unknown"}: ${promptPreview}`.slice(
         0,
         512
       ),
       evidenceRefs: [drawer.evidenceId],
       meta: {
         isolationMode: effectiveIsolation,
-        roleId: roleId || "subtask",
+        roleId: effectiveRoleKey,
         ok: Boolean(res?.ok),
         vendor: resolvedVendor,
         target:
@@ -1549,19 +2444,22 @@ export class CapabilityMembrane {
             : res?.target?.provider && res?.target?.model
               ? `${res.target.provider}:${res.target.model}`
               : null,
-        pollutedVendorRecorded: effectiveIsolation === "shared-write" && Boolean(resolvedVendor),
+        pollutedVendorRecorded: shouldRecordWritePollution,
+        ...(worktreeOutcome ? { worktreeAdopted: worktreeOutcome.adopted, worktreeAnchorId: worktreeOutcome.anchorId } : {}),
       },
       nowIso: finishIso,
     });
 
     return {
       ok: Boolean(res?.ok),
+      isolationMode: effectiveIsolation,
       target: res?.target || null,
       vendor: resolvedVendor,
       outputText: res?.outputText || "",
       parsedOutput: res?.parsedOutput || null,
       evidenceId: drawer.evidenceId,
       pollutedVendors,
+      ...(worktreeOutcome ? { worktreeOutcome } : {}),
       ...(res?.ok ? {} : { code: res?.errorCode || "DISPATCH_FAILED", error: res?.error || "Subtask dispatch failed." }),
     };
   }

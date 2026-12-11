@@ -931,7 +931,7 @@ export function validateAnchorContract(contract) {
 export function sealAnchorContractToRun(
   runPaths,
   contract,
-  { hostVendor = null, nowIso = new Date().toISOString() } = {}
+  { hostVendor = null, externalWriteVendors = [], nowIso = new Date().toISOString() } = {}
 ) {
   const validation = validateAnchorContract(contract);
   if (!validation.valid) {
@@ -956,7 +956,11 @@ export function sealAnchorContractToRun(
     });
   }
 
-  const state = sealAnchorContract(runPaths, contract, { hostVendor, nowIso });
+  const state = sealAnchorContract(runPaths, contract, {
+    hostVendor,
+    externalWriteVendors,
+    nowIso,
+  });
 
   const drawer = writeEvidenceDrawer(runPaths, {
     kind: "anchor_contract",
@@ -965,17 +969,22 @@ export function sealAnchorContractToRun(
     payload: {
       contract: state.anchorContract,
       hostVendor: state.hostVendor,
+      writePollutedVendors: state.writePollutedVendors,
       warnings: validation.warnings,
     },
     nowIso,
   });
 
   const lockIds = state.anchorContract.locks.map((l) => l.lockId);
+  const bpRef = state.anchorContract.blueprintRef || null;
   const spineRecord = appendSpineEvent(runPaths, {
     type: SPINE_EVENT_TYPES.ANCHOR_SEALED,
     actorRole: "anchor-compiler",
     actorVendor: state.hostVendor,
-    summary: `Sealed ${lockIds.length} rigid capability lock(s): ${lockIds.join(", ")}`.slice(0, 512),
+    summary: `${bpRef ? `[Blueprint #${bpRef.blueprintNo || "?"} ${bpRef.blueprintId}] ` : ""}Sealed ${lockIds.length} rigid capability lock(s): ${lockIds.join(", ")}`.slice(
+      0,
+      512
+    ),
     evidenceRefs: [drawer.evidenceId],
     meta: {
       lockCount: lockIds.length,
@@ -983,6 +992,7 @@ export function sealAnchorContractToRun(
       contractSha256: state.anchorContract.contractSha256,
       forbiddenZoneCount: state.anchorContract.forbiddenZones.length,
       vendorConstraintCount: Object.keys(state.anchorContract.vendorConstraints || {}).length,
+      ...(bpRef ? { blueprintId: bpRef.blueprintId, blueprintNo: bpRef.blueprintNo, blueprintRevision: bpRef.revision } : {}),
     },
     nowIso,
   });

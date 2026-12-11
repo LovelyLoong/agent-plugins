@@ -35,6 +35,7 @@ import {
 import {
   FLOW_STATES,
   FLOW_SUBPHASES,
+  INDEPENDENCE_POLICIES,
   TOKEN_STATES,
   deductEntropyBudget,
   injectMasterRulingAmendment,
@@ -501,6 +502,9 @@ export class RulingCriticHub {
         roleId: "reviewer",
         isolationMode: "read-only",
         requireCleanVendor: true,
+        allowSingleVendorCleanroom:
+          state.anchorContract?.executionTopology?.independencePolicy ===
+          INDEPENDENCE_POLICIES.SINGLE_VENDOR_CLEANROOM_FALLBACK,
         writePollutedVendors: effectivePollutedVendors,
         metadata: {
           phase: "refutation_probe",
@@ -703,6 +707,9 @@ export class RulingCriticHub {
         roleId: "reviewer",
         isolationMode: "read-only",
         requireCleanVendor: true,
+        allowSingleVendorCleanroom:
+          state.anchorContract?.executionTopology?.independencePolicy ===
+          INDEPENDENCE_POLICIES.SINGLE_VENDOR_CLEANROOM_FALLBACK,
         writePollutedVendors: effectivePollutedVendors,
         metadata: {
           phase: "ruling_card_synthesis",
@@ -1233,12 +1240,17 @@ export class RulingCriticHub {
       },
     };
 
+    const allowSingleVendorCleanroom =
+      state.anchorContract?.executionTopology?.independencePolicy ===
+      INDEPENDENCE_POLICIES.SINGLE_VENDOR_CLEANROOM_FALLBACK;
+
     const phase1Res = await this.dispatchAdapter.dispatchIsolatedAgent(this.runPaths.workspaceDir, {
       prompt: JSON.stringify(phase1Payload, null, 2),
       systemPrompt: phase1SystemPrompt,
       roleId: "reviewer",
       isolationMode: "read-only",
       requireCleanVendor: true,
+      allowSingleVendorCleanroom,
       writePollutedVendors: pollutedVendors,
       metadata: {
         phase: "critic_phase1_spine_only",
@@ -1306,6 +1318,7 @@ export class RulingCriticHub {
       roleId: "reviewer",
       isolationMode: "read-only",
       requireCleanVendor: true,
+      allowSingleVendorCleanroom,
       writePollutedVendors: pollutedVendors,
       preferredVendors: phase1Res.vendor ? [phase1Res.vendor] : [],
       metadata: {

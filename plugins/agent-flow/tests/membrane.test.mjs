@@ -970,7 +970,7 @@ test("6. AgentFlowMcpServer & startStdioServer enforce JSON-RPC 2.0 purity, wire
     assert.equal(initResp.result.serverInfo.name, SERVER_INFO.name);
 
     const listResp = await server.handleJsonRpcMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    assert.equal(listResp.result.tools.length, 9);
+    assert.equal(listResp.result.tools.length, 10);
     assert.deepEqual(
       listResp.result.tools.map((t) => t.name),
       TOOL_DEFINITIONS.map((t) => t.name)
@@ -1162,7 +1162,7 @@ test("7. cli.mjs parses arguments and executes all 11 subcommands cleanly with J
     // 1. help
     const helpRes = await runCli(["help"]);
     assert.equal(helpRes.ok, true);
-    assert.equal(helpRes.commands.length, 11);
+    assert.equal(helpRes.commands.length, 12);
 
     // 2. doctor (safe external stateDir vs unsafe in-workspace stateDir)
     const docSafe = await runCli(["doctor", "--workspace", ws, "--state-dir", stateDir]);
@@ -1283,6 +1283,378 @@ test("7. cli.mjs parses arguments and executes all 11 subcommands cleanly with J
     const outJson = JSON.parse(proc.stdout);
     assert.equal(outJson.ok, true);
     assert.equal(outJson.version, "2.0.0");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("8. Production default local tool execution bridge: AgentFlowMcpServer with zero injected toolExecutor runs real canonical & shell commands, enforces gaming pre-screen, and fingerprints artifacts", async () => {
+  const tmp = makeTempDir("af-prod-exec-");
+  try {
+    const ws = path.join(tmp, "repo");
+    const stateDir = path.join(tmp, "external-state");
+    initGitRepo(ws);
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+
+    // Zero injected toolExecutor (exact live stdio production setup!)
+    const server = new AgentFlowMcpServer({
+      defaultWorkspaceDir: ws,
+      stateDir,
+    });
+
+    const compiled = await server.invokeTool("flow_anchor_compile", {
+      intent: "Sync baseline and run real local build tool",
+      workspaceDir: ws,
+    });
+    assert.equal(compiled.ok, true);
+
+    const sealed = await server.invokeTool("flow_anchor_seal", {
+      runId: "flow_prod_bridge_01",
+      contract: compiled.draft,
+      hostVendor: "google",
+      workspaceDir: ws,
+      stateDir,
+    });
+    assert.equal(sealed.ok, true);
+
+    // 1. Canonical `repo.sync` unlocks via real local git HEAD baseline probe without injected mock
+    const syncRes = await server.invokeTool("flow_tool_invoke", {
+      runId: "flow_prod_bridge_01",
+      lockId: "lock_sync_baseline",
+      toolName: "repo.sync",
+      args: {},
+      workspaceDir: ws,
+      stateDir,
+    });
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.unlocked, true);
+
+    // 2. Shortcut gaming flag (`--dry-run`) is pre-screened & blocked BEFORE spawning real subprocess
+    const markerFile = path.join(ws, "src", "should-not-exist.txt");
+    const gamingRes = await server.invokeTool("flow_tool_invoke", {
+      runId: "flow_prod_bridge_01",
+      lockId: "lock_build_compile",
+      toolName: "project.compile",
+      args: {
+        command: `"${process.execPath}" -e "require('fs').writeFileSync('src/should-not-exist.txt','bad')" --dry-run`,
+      },
+      workspaceDir: ws,
+      stateDir,
+    });
+    assert.equal(gamingRes.ok, false);
+    assert.equal(gamingRes.code, "SEMANTIC_ASSERTION_GAMING");
+    assert.equal(fs.existsSync(markerFile), false, "Gaming command must not execute subprocess");
+
+    // 3. Real local command executes, writes artifact, fingerprints it, and unlocks downstream lock
+    const buildRes = await server.invokeTool("flow_tool_invoke", {
+      runId: "flow_prod_bridge_01",
+      lockId: "lock_build_compile",
+      toolName: "project.compile",
+      args: {
+        command: `"${process.execPath}" -e "require('fs').writeFileSync('src/built.txt','ok-v1')"`,
+        artifactPaths: ["src/built.txt"],
+      },
+      workspaceDir: ws,
+      stateDir,
+    });
+    assert.equal(buildRes.ok, true);
+    assert.equal(buildRes.unlocked, true);
+    assert.equal(fs.readFileSync(path.join(ws, "src", "built.txt"), "utf8"), "ok-v1");
+
+    // 4. Out-of-membrane overwrite auto-revokes the real production token
+    fs.writeFileSync(path.join(ws, "src", "built.txt"), "tampered-outside", "utf8");
+    const statusAfter = await server.invokeTool("flow_membrane_status", {
+      runId: "flow_prod_bridge_01",
+      auditArtifacts: true,
+      workspaceDir: ws,
+      stateDir,
+    });
+    assert.equal(statusAfter.artifactAudit.tampered, true);
+    assert.equal(statusAfter.tokens.lock_build_compile.state, TOKEN_STATES.REVOKED);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("9. Reusable role-free Workflow Blueprints: anti-persona guard, SHA-256 script pinning, and one-step launch by #number, ID, or alias", async () => {
+  const tmp = makeTempDir("af-blueprint-");
+  try {
+    const ws = path.join(tmp, "repo");
+    const stateDir = path.join(tmp, "external-state");
+    initGitRepo(ws);
+    fs.mkdirSync(path.join(ws, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+
+    const scriptRel = "scripts/check-release.mjs";
+    fs.writeFileSync(
+      path.join(ws, scriptRel),
+      `import fs from "node:fs"; fs.writeFileSync("src/release.stamp", "verified-v1"); console.log("1 passed");\n`,
+      "utf8"
+    );
+
+    const server = new AgentFlowMcpServer({
+      defaultWorkspaceDir: ws,
+      stateDir,
+    });
+
+    // 1. Theatrical SubAgent persona definitions MUST fail closed with PERSONA_ROLEPLAY_FORBIDDEN
+    await assert.rejects(
+      () =>
+        server.invokeTool("flow_blueprint", {
+          action: "save",
+          name: "Bad Persona Flow",
+          intent: "Sync baseline and compile module",
+          executionTopology: {
+            personas: [{ role: "Senior Architect", prompt: "Act like a grumpy tech lead" }],
+          },
+          workspaceDir: ws,
+          stateDir,
+        }),
+      { code: "PERSONA_ROLEPLAY_FORBIDDEN" }
+    );
+
+    // 2. Save Blueprint #1 with bound SHA-256-pinned toolScript & adaptive topology
+    const saved = await server.invokeTool("flow_blueprint", {
+      action: "save",
+      name: "Safe Schema Release",
+      aliases: ["schema-flow", "发布门禁"],
+      intent: "Sync baseline and verify release invariants cleanly",
+      forbiddenZones: ["core/kernel/**"],
+      contract: {
+        intentSummary: "Safe Schema Release",
+        forbiddenZones: ["core/kernel/**"],
+        locks: [
+          {
+            lockId: "lock_sync",
+            kind: "tool_order",
+            label: "Sync repository baseline",
+            toolName: "repo.sync",
+            dependsOn: [],
+          },
+          {
+            lockId: "lock_release_script",
+            kind: "exit_metric",
+            label: "Run pinned release verification script",
+            toolName: "script.release_verify",
+            dependsOn: ["lock_sync"],
+            semanticAssertion: {
+              minTargetScope: ["src"],
+              artifactPaths: ["src/release.stamp"],
+            },
+          },
+        ],
+      },
+      toolScripts: {
+        release_verify: {
+          lockId: "lock_release_script",
+          toolName: "script.release_verify",
+          scriptPath: scriptRel,
+          pinScriptSha256: true,
+          targetPaths: ["src"],
+        },
+      },
+      executionTopology: {
+        independencePolicy: "adaptive_peer_cross_review",
+        autoRebrain: true,
+        rebrainStrategy: "parallel_race",
+      },
+      workspaceDir: ws,
+      stateDir,
+    });
+    assert.equal(saved.ok, true);
+    assert.equal(saved.blueprint.blueprintNo, 1);
+    assert.ok(saved.blueprint.toolScripts.release_verify.expectedSha256);
+
+    // List & get by number and alias
+    const listed = await server.invokeTool("flow_blueprint", { action: "list", workspaceDir: ws, stateDir });
+    assert.equal(listed.count, 1);
+    assert.equal(listed.blueprints[0].blueprintNo, 1);
+
+    const fetchedByNum = await server.invokeTool("flow_blueprint", {
+      action: "get",
+      ref: "#1",
+      workspaceDir: ws,
+      stateDir,
+    });
+    assert.equal(fetchedByNum.blueprint.blueprintId, "safe-schema-release");
+
+    // 3. Launch Run A by numeric ref `1` (integer) and unlock bound script without passing toolName or command!
+    const launchedA = await server.invokeTool("flow_blueprint", {
+      action: "launch",
+      ref: 1,
+      runId: "run_from_bp_num1",
+      hostVendor: "google",
+      workspaceDir: ws,
+      stateDir,
+    });
+    assert.equal(launchedA.ok, true);
+    assert.equal(launchedA.state.status, FLOW_STATES.AUTONOMOUS);
+    assert.equal(launchedA.state.anchorContract.blueprintRef.blueprintNo, 1);
+
+    const syncUnlock = await server.invokeTool("flow_tool_invoke", {
+      runId: "run_from_bp_num1",
+      lockId: "lock_sync",
+    });
+    assert.equal(syncUnlock.ok, true);
+    assert.equal(syncUnlock.unlocked, true);
+
+    const scriptUnlock = await server.invokeTool("flow_tool_invoke", {
+      runId: "run_from_bp_num1",
+      lockId: "lock_release_script",
+    });
+    assert.equal(scriptUnlock.ok, true);
+    assert.equal(scriptUnlock.unlocked, true);
+    assert.equal(fs.readFileSync(path.join(ws, "src", "release.stamp"), "utf8"), "verified-v1");
+
+    // 4. Launch Run B via CLI using Unicode alias "发布门禁", then tamper with verification script -> TOOL_SCRIPT_TAMPERED!
+    const launchedB = await runCli(
+      ["blueprint", "launch", "发布门禁", "--run", "run_from_bp_alias", "--host-vendor", "anthropic"],
+      { workspaceDir: ws, stateDir }
+    );
+    assert.equal(launchedB.ok, true);
+
+    await server.invokeTool("flow_tool_invoke", {
+      runId: "run_from_bp_alias",
+      lockId: "lock_sync",
+    });
+
+    // Agent attempts to gut `scripts/check-release.mjs` mid-run!
+    fs.writeFileSync(path.join(ws, scriptRel), `process.exit(0);\n`, "utf8");
+
+    const tamperedScriptRes = await server.invokeTool("flow_tool_invoke", {
+      runId: "run_from_bp_alias",
+      lockId: "lock_release_script",
+    });
+    assert.equal(tamperedScriptRes.ok, false);
+    assert.equal(tamperedScriptRes.unlocked, false);
+    assert.equal(tamperedScriptRes.code, "TOOL_SCRIPT_TAMPERED");
+
+    // Blueprint launch also fails closed before minting run state when pinned script is tampered
+    await assert.rejects(
+      () =>
+        server.invokeTool("flow_blueprint", {
+          action: "launch",
+          ref: "schema-flow",
+          runId: "run_should_not_mint",
+          workspaceDir: ws,
+          stateDir,
+        }),
+      { code: "TOOL_SCRIPT_TAMPERED" }
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("10. Universal Host-Harness Interoperability: MCP host auto-detection, child-worktree gate guard, isolated-worktree subtask, and external writer attestation", async () => {
+  const tmp = makeTempDir("af-harness-interop-");
+  try {
+    const canonicalWs = path.join(tmp, "canonical-repo");
+    const childSwarmWorktree = path.join(tmp, "child-worker-wt");
+    const stateDir = path.join(tmp, "external-state");
+    initGitRepo(canonicalWs);
+    fs.mkdirSync(path.join(canonicalWs, "src"), { recursive: true });
+    fs.mkdirSync(childSwarmWorktree, { recursive: true });
+
+    const adapter = createDispatchAdapter({
+      getDispatchCapabilitiesImpl: () => mockThreeVendorCapabilities(),
+      runStandaloneAskImpl: async (execDir, opts) => {
+        if (opts.metadata?.isolationMode === "isolated-worktree") {
+          fs.mkdirSync(path.join(execDir, "src"), { recursive: true });
+          fs.writeFileSync(path.join(execDir, "src", "proto.mjs"), "export const ok = true;\n", "utf8");
+        }
+        return {
+          ok: true,
+          target: { provider: "codex", model: "gpt-6.2-astra" },
+          vendor: "openai",
+          outputText: "isolated subtask completed",
+        };
+      },
+    });
+
+    const server = new AgentFlowMcpServer({
+      defaultWorkspaceDir: canonicalWs,
+      stateDir,
+      dispatchAdapter: adapter,
+    });
+
+    // 1. Simulate Claude Code MCP handshake (`clientInfo.name = "claude-code"`) -> auto-detects hostVendor="anthropic"
+    await server.handleJsonRpcMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { clientInfo: { name: "claude-code", version: "1.0.0" } },
+    });
+
+    const compiled = await server.invokeTool("flow_anchor_compile", {
+      intent: "Sync baseline and compile src",
+      workspaceDir: canonicalWs,
+    });
+    const sealed = await server.invokeTool("flow_anchor_seal", {
+      runId: "run_cc_harness_01",
+      contract: compiled.draft,
+      workspaceDir: canonicalWs,
+      stateDir,
+    });
+    assert.equal(sealed.ok, true);
+    assert.equal(sealed.state.hostVendor, "anthropic");
+    assert.deepEqual(sealed.state.writePollutedVendors, ["anthropic"]);
+
+    // 2. Child/sibling harness worker (e.g. CC --worktree / Gemini Swarm share / Orca) inspects status
+    const childStatus = await server.invokeTool("flow_membrane_status", {
+      runId: "run_cc_harness_01",
+      workspaceDir: childSwarmWorktree,
+    });
+    assert.equal(childStatus.ok, true);
+    assert.equal(childStatus.capabilitySurface.workspaceContext.isCanonicalWorkspace, false);
+    assert.equal(childStatus.capabilitySurface.workspaceContext.pendingMergeToCanonicalRequired, true);
+
+    // 3. Child worker attempting to unlock a canonical lock BEFORE merging fails closed with CHILD_WORKSPACE_UNMERGED!
+    const childBlocked = await server.invokeTool("flow_tool_invoke", {
+      runId: "run_cc_harness_01",
+      lockId: "lock_sync_baseline",
+      workspaceDir: childSwarmWorktree,
+    });
+    assert.equal(childBlocked.ok, false);
+    assert.equal(childBlocked.unlocked, false);
+    assert.equal(childBlocked.code, "CHILD_WORKSPACE_UNMERGED");
+
+    // 4. Isolated-worktree subtask runs in a sibling worktree without polluting or modifying canonical workspace
+    const isoScratch = await server.invokeTool("flow_dispatch_subtask", {
+      runId: "run_cc_harness_01",
+      prompt: "Prototype candidate approach in isolated sibling worktree",
+      isolationMode: "isolated-worktree",
+      adoptWorktreeChanges: false,
+    });
+    assert.equal(isoScratch.ok, true);
+    assert.equal(isoScratch.worktreeOutcome.adopted, false);
+    assert.equal(fs.existsSync(path.join(canonicalWs, "src", "proto.mjs")), false);
+    // Counterpart vendor (openai) stays clean because isolated scratch worktree was NOT merged into canonical workspace!
+    assert.deepEqual(isoScratch.pollutedVendors, ["anthropic"]);
+
+    // Adopting an isolated-worktree subtask merges into canonical workspace AND records openai write participation
+    const isoAdopted = await server.invokeTool("flow_dispatch_subtask", {
+      runId: "run_cc_harness_01",
+      prompt: "Implement and adopt isolated worktree patch",
+      isolationMode: "isolated-worktree",
+      adoptWorktreeChanges: true,
+    });
+    assert.equal(isoAdopted.ok, true);
+    assert.equal(isoAdopted.worktreeOutcome.adopted, true);
+    assert.equal(fs.existsSync(path.join(canonicalWs, "src", "proto.mjs")), true);
+    assert.deepEqual(isoAdopted.pollutedVendors, ["anthropic", "openai"]);
+
+    // 5. Coordinator unlocks canonical lock on canonical workspace (omitting workspaceDir binds automatically to sealed canonicalWs!)
+    const canonUnlock = await server.invokeTool("flow_tool_invoke", {
+      runId: "run_cc_harness_01",
+      lockId: "lock_sync_baseline",
+      externalWriteVendors: ["google"],
+    });
+    assert.equal(canonUnlock.ok, true);
+    assert.equal(canonUnlock.unlocked, true);
+
+    const finalStatus = await server.invokeTool("flow_membrane_status", { runId: "run_cc_harness_01" });
+    assert.deepEqual(finalStatus.writePollutedVendors, ["anthropic", "google", "openai"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

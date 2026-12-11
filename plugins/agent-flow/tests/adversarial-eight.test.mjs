@@ -2303,7 +2303,7 @@ test("9. End-to-End Architecture & Zero-Reverse-Dependency Audit: zero reverse d
   const runtimeModules = flowMjsFiles.filter(
     (f) => !path.relative(PLUGIN_ROOT, f).replace(/\\/g, "/").startsWith("tests/")
   );
-  assert.equal(runtimeModules.length, 12, "Expected 12 runtime v2 modules under plugins/agent-flow/");
+  assert.equal(runtimeModules.length, 13, "Expected 13 runtime v2 modules under plugins/agent-flow/");
 
   for (const file of flowMjsFiles) {
     const rel = path.relative(PLUGIN_ROOT, file).replace(/\\/g, "/");

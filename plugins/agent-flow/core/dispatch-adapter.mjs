@@ -174,6 +174,7 @@ const DEFAULT_NON_GIT_SKIP_DIRS = new Set([".git", "node_modules"]);
 const VENDOR_ALIASES = Object.freeze({
   openai: "openai",
   codex: "openai",
+  "codex-cli": "openai",
   gpt: "openai",
   anthropic: "anthropic",
   claude: "anthropic",
@@ -184,6 +185,37 @@ const VENDOR_ALIASES = Object.freeze({
   antigravity: "google",
   agy: "google",
 });
+
+/**
+ * Universally detects the active host agent vendor across Claude Code, Codex CLI,
+ * Antigravity, Gemini CLI, and generic MCP hosts without hardcoding any single IDE.
+ * Precedence: explicitHostVendor > MCP initialize clientInfo.name > environment inference.
+ */
+export function detectActiveHostVendor({
+  explicitHostVendor = null,
+  mcpClientName = null,
+  env = process.env,
+} = {}) {
+  const fromExplicit = normalizeVendor(explicitHostVendor);
+  if (fromExplicit) return fromExplicit;
+
+  if (typeof mcpClientName === "string" && mcpClientName.trim()) {
+    const clean = mcpClientName.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(VENDOR_ALIASES, clean)) {
+      return VENDOR_ALIASES[clean];
+    }
+    if (/\bclaude\b|anthropic/.test(clean)) return "anthropic";
+    if (/\bcodex\b|openai/.test(clean)) return "openai";
+    if (/\bantigravity\b|\bagy\b|\bgemini\b/.test(clean)) return "google";
+  }
+
+  try {
+    const inferred = inferHostVendor({ env });
+    return normalizeVendor(inferred?.vendor || inferred);
+  } catch {
+    return null;
+  }
+}
 
 function walkNonGitFiles(rootDir, currentDir, ignorePaths, out) {
   let entries;
@@ -427,13 +459,17 @@ export function collectAvailableCandidates({
 
   const hasDriverTable = Array.isArray(caps?.drivers);
   const availableDrivers = new Set(
-    (caps?.drivers || []).filter((d) => d && d.available).map((d) => d.id)
+    (caps?.drivers || [])
+      .filter((d) => d && d.available)
+      .map((d) => d.driverId || d.id)
+      .filter(Boolean)
   );
   const providerDriverMap = new Map();
   for (const d of caps?.drivers || []) {
     if (!d || !d.available) continue;
+    const drvId = d.driverId || d.id || null;
     for (const p of d.supportsProviders || []) {
-      if (!providerDriverMap.has(p)) providerDriverMap.set(p, d.id);
+      if (!providerDriverMap.has(p)) providerDriverMap.set(p, drvId);
     }
   }
 
@@ -714,6 +750,33 @@ export function selectDistinctHeterogeneousPair({
 }
 
 /**
+ * Counts all distinct known model vendors currently available on this host machine
+ * (ignoring write-pollution state) so adaptive independence policies can distinguish
+ * true 1-vendor solo-subscription machines from multi-vendor setups where all vendors were polluted.
+ */
+export function countDistinctAvailableVendors({
+  workspaceDir = process.cwd(),
+  capabilities = null,
+  homeDir = os.homedir(),
+  env = process.env,
+  nowMs = Date.now(),
+} = {}) {
+  const all = collectAvailableCandidates({
+    workspaceDir,
+    roleId: "reviewer",
+    capabilities,
+    homeDir,
+    env,
+    nowMs,
+  });
+  const vendors = [...new Set(all.map((c) => c.vendor).filter(Boolean))].sort(codepointCmp);
+  return {
+    count: vendors.length,
+    vendors,
+  };
+}
+
+/**
  * Creates a clean dispatch adapter instance with optional dependency injection for
  * deterministic tests while keeping production invocations fail-closed (`allowTestDrivers: false`).
  */
@@ -801,6 +864,22 @@ export function createDispatchAdapter({
       });
     },
 
+    countDistinctAvailableVendors(opts = {}) {
+      const capabilities =
+        opts.capabilities ||
+        getCapsImpl(opts.workspaceDir || process.cwd(), {
+          homeDir: opts.homeDir || homeDir,
+          env: opts.env || env,
+          nowMs: opts.nowMs,
+        });
+      return countDistinctAvailableVendors({
+        homeDir,
+        env,
+        ...opts,
+        capabilities,
+      });
+    },
+
     async dispatchIsolatedAgent(
       workspaceDir,
       {
@@ -813,6 +892,7 @@ export function createDispatchAdapter({
         writePollutedVendors = [],
         excludedVendors = [],
         requireCleanVendor = false,
+        allowSingleVendorCleanroom = false,
         preferredVendors = [],
         fallback = "auto",
         reviewReceipt = false,
@@ -823,6 +903,7 @@ export function createDispatchAdapter({
       } = {}
     ) {
       const effectiveIsolation = isolationMode === "shared-write" ? "shared-write" : "read-only";
+      let independenceMode = requireCleanVendor ? "strict_heterogeneous" : "open_dispatch";
       const pollutedSet = new Set(
         [
           ...(Array.isArray(writePollutedVendors) ? writePollutedVendors : []),
@@ -867,17 +948,55 @@ export function createDispatchAdapter({
           },
         ];
       } else if (requireCleanVendor) {
-        const selected = this.selectCleanHeterogeneousTarget({
-          workspaceDir,
-          roleId,
-          tier,
-          writePollutedVendors,
-          excludedVendors,
-          preferredVendors,
-          capabilities,
-        });
-        candidateQueue =
-          fallback === "none" ? [selected.target] : [selected.target, ...selected.fallbackTargets];
+        try {
+          const selected = this.selectCleanHeterogeneousTarget({
+            workspaceDir,
+            roleId,
+            tier,
+            writePollutedVendors,
+            excludedVendors,
+            preferredVendors,
+            capabilities,
+          });
+          candidateQueue =
+            fallback === "none" ? [selected.target] : [selected.target, ...selected.fallbackTargets];
+        } catch (err) {
+          if (err?.code === "NO_CLEAN_HETEROGENEOUS_VENDOR" && allowSingleVendorCleanroom === true) {
+            const caps =
+              capabilities ||
+              getCapsImpl(workspaceDir, {
+                homeDir,
+                env,
+              });
+            const avail = countDistinctAvailableVendors({
+              workspaceDir,
+              capabilities: caps,
+              homeDir,
+              env,
+            });
+            // 防退化因果说明: 仅当宿主机器全局可用异构厂商总数 <= 1（单订阅开发者环境）且契约显式授权 single_vendor_cleanroom_fallback 时才允许零上下文只读净室核验；多厂商环境全部写污染时严禁绕过 NO_CLEAN_HETEROGENEOUS_VENDOR（Redline #4）。
+            if (avail.count <= 1) {
+              const soloCandidates = collectAvailableCandidates({
+                workspaceDir,
+                roleId,
+                tier,
+                capabilities: caps,
+                homeDir,
+                env,
+              }).filter((c) => Boolean(c.vendor));
+              if (soloCandidates.length > 0) {
+                candidateQueue = fallback === "none" ? [soloCandidates[0]] : soloCandidates;
+                independenceMode = "single_vendor_isolated_cleanroom";
+              } else {
+                throw err;
+              }
+            } else {
+              throw err;
+            }
+          } else {
+            throw err;
+          }
+        }
       } else {
         const caps =
           capabilities ||
@@ -935,6 +1054,7 @@ export function createDispatchAdapter({
             target: resolvedTarget,
             vendor: resolvedVendor,
             driver: raw.driver || cand?.driver || null,
+            independenceMode,
             outputText,
             parsedOutput: parsedOutput || null,
             durationMs: Number(raw.durationMs) || 0,

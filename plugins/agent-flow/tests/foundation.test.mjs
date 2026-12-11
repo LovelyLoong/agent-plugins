@@ -21,7 +21,9 @@ import {
   computeArtifactFingerprints,
   computeRepoKey,
   computeSafeWorkspaceHash,
+  countDistinctAvailableVendors,
   createDispatchAdapter,
+  detectActiveHostVendor,
   execGitSync,
   findReceiptAcrossStores,
   normSlash,
@@ -35,9 +37,12 @@ import {
 import {
   assertSafeId,
   assertStateDirOutsideWorkspace,
+  peekSealedRunWorkspaceDir,
+  resolveBlueprintStorePaths,
   resolveRunPaths,
   resolveStateBaseDir,
 } from "../core/paths.mjs";
+import * as blueprintRegistry from "../membrane/blueprint-registry.mjs";
 import {
   FLOW_STATES,
   FLOW_SUBPHASES,
@@ -840,7 +845,7 @@ test("5. Clean-room v2 guardrails: zero v1 baggage, single cross-base adapter, z
   const runtimeModules = flowModules.filter(
     (p) => !path.relative(PLUGIN_ROOT, p).replace(/\\/g, "/").startsWith("tests/")
   );
-  assert.equal(runtimeModules.length, 12, "Expected all 12 v2 runtime modules under plugins/agent-flow/");
+  assert.equal(runtimeModules.length, 13, "Expected all 13 v2 runtime modules under plugins/agent-flow/");
   for (const modPath of runtimeModules) {
     const rel = path.relative(PLUGIN_ROOT, modPath).replace(/\\/g, "/");
     const text = fs.readFileSync(modPath, "utf8");
@@ -850,6 +855,31 @@ test("5. Clean-room v2 guardrails: zero v1 baggage, single cross-base adapter, z
       `Runtime module ${rel} must not throw NOT_IMPLEMENTED_WAVE2 after Wave 2 implementation.`
     );
   }
+
+  for (const fnName of [
+    "assertZeroPersonaRoleplay",
+    "normalizeToolScripts",
+    "verifyPinnedToolScripts",
+    "normalizeExecutionTopology",
+    "saveWorkflowBlueprint",
+    "listWorkflowBlueprints",
+    "resolveWorkflowBlueprint",
+    "deleteWorkflowBlueprint",
+    "launchWorkflowBlueprint",
+  ]) {
+    assert.equal(
+      typeof blueprintRegistry[fnName],
+      "function",
+      `membrane/blueprint-registry.mjs must export function '${fnName}'`
+    );
+  }
+  assert.equal(detectActiveHostVendor({ mcpClientName: "claude-code", env: {} }), "anthropic");
+  assert.equal(detectActiveHostVendor({ mcpClientName: "codex-cli", env: {} }), "openai");
+  assert.equal(detectActiveHostVendor({ mcpClientName: "antigravity", env: {} }), "google");
+  assert.equal(detectActiveHostVendor({ mcpClientName: "cursor", env: {} }), null);
+  assert.equal(typeof countDistinctAvailableVendors, "function");
+  assert.equal(typeof resolveBlueprintStorePaths, "function");
+  assert.equal(typeof peekSealedRunWorkspaceDir, "function");
 
   for (const fnName of [
     "compileAnchorDraft",
@@ -1000,7 +1030,7 @@ test("5. Clean-room v2 guardrails: zero v1 baggage, single cross-base adapter, z
       method: "tools/list",
     });
     assert.equal(listResp.result.tools.length, TOOL_DEFINITIONS.length);
-    assert.equal(listResp.result.tools.length, 9);
+    assert.equal(listResp.result.tools.length, 10);
 
     // Seed a run and query via MCP flow_membrane_status & flow_audit_ledger
     const runPaths = resolveRunPaths({ runId: "flow_mcp_smoke", stateDir, workspaceDir: ws });

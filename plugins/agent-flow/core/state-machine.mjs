@@ -69,6 +69,16 @@ export const LOCK_KINDS = Object.freeze({
   EXIT_METRIC: "exit_metric",
 });
 
+export const INDEPENDENCE_POLICIES = Object.freeze({
+  STRICT_HETEROGENEOUS: "strict_heterogeneous",
+  ADAPTIVE_PEER_CROSS_REVIEW: "adaptive_peer_cross_review",
+  SINGLE_VENDOR_CLEANROOM_FALLBACK: "single_vendor_cleanroom_fallback",
+});
+
+export const CHILD_WORKSPACE_POLICIES = Object.freeze({
+  MERGE_BEFORE_GATE: "merge_before_gate",
+});
+
 export const MIN_RIGID_LOCKS = 2;
 export const MAX_RIGID_LOCKS = 5;
 export const TWO_STRIKE_THRESHOLD = 2;
@@ -616,7 +626,7 @@ export function transitionRunState(runPaths, event, opts = {}) {
 export function sealAnchorContract(
   runPaths,
   contract,
-  { hostVendor = null, nowIso = new Date().toISOString() } = {}
+  { hostVendor = null, externalWriteVendors = [], nowIso = new Date().toISOString() } = {}
 ) {
   if (!contract || typeof contract !== "object") {
     throw createCodedError("INVALID_ANCHOR_CONTRACT", "Anchor contract must be a non-null object.");
@@ -685,6 +695,48 @@ export function sealAnchorContract(
 
   const exitCriteria = Array.isArray(contract.exitCriteria) ? [...contract.exitCriteria] : [];
 
+  const blueprintRef =
+    contract.blueprintRef && typeof contract.blueprintRef === "object" && !Array.isArray(contract.blueprintRef)
+      ? {
+          blueprintId: String(contract.blueprintRef.blueprintId || "").trim() || null,
+          blueprintNo:
+            Number.isInteger(Number(contract.blueprintRef.blueprintNo)) && Number(contract.blueprintRef.blueprintNo) > 0
+              ? Number(contract.blueprintRef.blueprintNo)
+              : null,
+          name: String(contract.blueprintRef.name || "").trim() || null,
+          revision:
+            Number.isInteger(Number(contract.blueprintRef.revision)) && Number(contract.blueprintRef.revision) > 0
+              ? Number(contract.blueprintRef.revision)
+              : 1,
+        }
+      : null;
+
+  const toolScripts =
+    contract.toolScripts && typeof contract.toolScripts === "object" && !Array.isArray(contract.toolScripts)
+      ? structuredClone(contract.toolScripts)
+      : {};
+
+  const rawTopo =
+    contract.executionTopology && typeof contract.executionTopology === "object" && !Array.isArray(contract.executionTopology)
+      ? contract.executionTopology
+      : null;
+  const executionTopology = rawTopo
+    ? {
+        harnessMode: "universal",
+        childWorkspacePolicy: CHILD_WORKSPACE_POLICIES.MERGE_BEFORE_GATE,
+        subtaskIsolationDefault: ["read-only", "isolated-worktree", "shared-write"].includes(
+          rawTopo.subtaskIsolationDefault
+        )
+          ? rawTopo.subtaskIsolationDefault
+          : "read-only",
+        independencePolicy: Object.values(INDEPENDENCE_POLICIES).includes(rawTopo.independencePolicy)
+          ? rawTopo.independencePolicy
+          : INDEPENDENCE_POLICIES.STRICT_HETEROGENEOUS,
+        autoRebrain: rawTopo.autoRebrain === true,
+        rebrainStrategy: rawTopo.rebrainStrategy === "parallel_race" ? "parallel_race" : "single",
+      }
+    : null;
+
   return mutateRunState(runPaths, (state) => {
     const sealedContract = {
       sealed: true,
@@ -694,6 +746,9 @@ export function sealAnchorContract(
       forbiddenZones,
       vendorConstraints,
       exitCriteria,
+      ...(blueprintRef ? { blueprintRef } : {}),
+      ...(Object.keys(toolScripts).length > 0 ? { toolScripts } : {}),
+      ...(executionTopology ? { executionTopology } : {}),
     };
     sealedContract.contractSha256 = sha256Digest(Buffer.from(canonicalJson(sealedContract), "utf8"));
 
@@ -718,6 +773,26 @@ export function sealAnchorContract(
         action: "seal_anchors_host_vendor",
         worktreeId: null,
       });
+    } else if (normHost) {
+      state.hostVendor = state.hostVendor || normHost;
+      state.verification.activeBrainVendor = state.verification.activeBrainVendor || normHost;
+    }
+
+    for (const rawExt of Array.isArray(externalWriteVendors) ? externalWriteVendors : []) {
+      const extVendor = normalizeVendor(rawExt);
+      if (extVendor && !state.writePollutedVendors.includes(extVendor)) {
+        state.writePollutedVendors.push(extVendor);
+        state.writePollutedVendors.sort(codepointCmp);
+        state.vendorWriteLedger.push({
+          at: nowIso,
+          vendor: extVendor,
+          provider: null,
+          model: null,
+          actorRole: "external_harness_worker",
+          action: "seal_anchors_external_write_vendor",
+          worktreeId: null,
+        });
+      }
     }
 
     applyStateTransition(state, "seal_anchors", {

@@ -7,7 +7,7 @@
  * Owner: Wave 2A (`membrane`)
  * Sole State Sovereignty:
  *   Stdio JSON-RPC 2.0 MCP transport surface (`agent-flow-mcp` v2.0.0)
- *   exposing the 9 locked control-plane tools with non-blocking concurrent
+ *   exposing the 10 locked control-plane tools with non-blocking concurrent
  *   dispatch, `notifications/progress` heartbeats, and clean constructor DI.
  * Strict Non-Goals:
  *   - NEVER pollute `process.stdout` with non-JSON-RPC log bytes.
@@ -25,15 +25,22 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { createDispatchAdapter } from "./core/dispatch-adapter.mjs";
+import { createDispatchAdapter, detectActiveHostVendor } from "./core/dispatch-adapter.mjs";
 import { auditLedgerIntegrity, openTargetedDrawers, readSpine } from "./core/ledger-store.mjs";
-import { resolveRunPaths } from "./core/paths.mjs";
+import { peekSealedRunWorkspaceDir, resolveRunPaths } from "./core/paths.mjs";
 import { loadRunState } from "./core/state-machine.mjs";
 import {
   compileAnchorDraft,
   reviseAnchorDraft,
   sealAnchorContractToRun,
 } from "./membrane/anchor-compiler.mjs";
+import {
+  deleteWorkflowBlueprint,
+  launchWorkflowBlueprint,
+  listWorkflowBlueprints,
+  resolveWorkflowBlueprint,
+  saveWorkflowBlueprint,
+} from "./membrane/blueprint-registry.mjs";
 import { CapabilityMembrane } from "./membrane/capability-membrane.mjs";
 import { WorktreeAnchorManager } from "./worktree/anchor-manager.mjs";
 import { HeterogeneousScheduler } from "./scheduler/heterogeneous-scheduler.mjs";
@@ -80,6 +87,47 @@ export const TOOL_DEFINITIONS = Object.freeze([
         runId: { type: "string", minLength: 1 },
         contract: { type: "object" },
         hostVendor: { type: "string" },
+        externalWriteVendors: { type: "array", items: { type: "string" } },
+        workspaceDir: { type: "string" },
+        stateDir: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "flow_blueprint",
+    description:
+      "Manage and launch reusable role-free v2 Workflow Blueprints (rigid capability locks + deterministic toolScripts + universal harness topology) by name, ID, or numeric blueprintNo.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["save", "list", "get", "launch", "delete"],
+        },
+        ref: { type: ["string", "integer"] },
+        blueprintId: { type: "string", minLength: 1 },
+        name: { type: "string", minLength: 1 },
+        description: { type: "string" },
+        aliases: { type: "array", items: { type: "string" } },
+        tags: { type: "array", items: { type: "string" } },
+        intent: { type: "string" },
+        constraints: { type: "array", items: { type: "string" } },
+        forbiddenZones: { type: "array", items: { type: "string" } },
+        vendorConstraints: { type: "object" },
+        exitCriteria: { type: "array" },
+        contract: { type: "object" },
+        toolScripts: { type: ["object", "array"] },
+        executionTopology: { type: "object" },
+        overwrite: { type: "boolean", default: true },
+        tag: { type: "string" },
+        query: { type: "string" },
+        runId: { type: "string", minLength: 1 },
+        intentOverride: { type: "string" },
+        extraForbiddenZones: { type: "array", items: { type: "string" } },
+        hostVendor: { type: "string" },
+        externalWriteVendors: { type: "array", items: { type: "string" } },
         workspaceDir: { type: "string" },
         stateDir: { type: "string" },
       },
@@ -88,7 +136,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "flow_membrane_status",
     description:
-      "Inspect live 5-state lifecycle status, unlocked/locked/revoked capability tokens, entropy budget, write-polluted vendors, worktree anchors, and active Master ruling suspension.",
+      "Inspect live 5-state lifecycle status, unlocked/locked/revoked capability tokens, entropy budget, write-polluted vendors, worktree anchors, workspace convergence context, and active Master ruling suspension.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -96,6 +144,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
       properties: {
         runId: { type: "string", minLength: 1 },
         auditArtifacts: { type: "boolean", default: false },
+        externalWriteVendors: { type: "array", items: { type: "string" } },
         workspaceDir: { type: "string" },
         stateDir: { type: "string" },
       },
@@ -104,11 +153,11 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "flow_tool_invoke",
     description:
-      "Invoke a managed tool through the Capability Membrane (enforces prerequisite locks, semantic assertions, artifact fingerprinting, cleanroom anchoring, and Drawer evidence logging).",
+      "Invoke a managed tool or bound blueprint toolScript through the Capability Membrane (enforces canonical workspace convergence, prerequisite locks, script SHA-256 pins, semantic assertions, artifact fingerprinting, and Drawer evidence logging).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["runId", "lockId", "toolName"],
+      required: ["runId", "lockId"],
       properties: {
         runId: { type: "string", minLength: 1 },
         lockId: { type: "string", minLength: 1 },
@@ -118,6 +167,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         actorRole: { type: "string" },
         actorVendor: { type: "string" },
         receiptId: { type: "string" },
+        externalWriteVendors: { type: "array", items: { type: "string" } },
         workspaceDir: { type: "string" },
         stateDir: { type: "string" },
       },
@@ -126,7 +176,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "flow_dispatch_subtask",
     description:
-      "Dispatch an autonomous cross-vendor subtask via agent-dispatch (open from t=0; automatically tracks write-polluted vendors for shared-write calls).",
+      "Dispatch an autonomous role-free cross-vendor subtask via agent-dispatch (supports read-only, isolated-worktree, and shared-write isolation modes across any host harness).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -135,11 +185,17 @@ export const TOOL_DEFINITIONS = Object.freeze([
         runId: { type: "string", minLength: 1 },
         prompt: { type: "string", minLength: 1 },
         systemPrompt: { type: "string" },
-        isolationMode: { type: "string", enum: ["read-only", "shared-write"], default: "read-only" },
+        isolationMode: {
+          type: "string",
+          enum: ["read-only", "isolated-worktree", "shared-write"],
+        },
         roleId: { type: "string" },
         tier: { type: "string" },
+        preferredVendor: { type: "string" },
         targetOverride: { type: "string" },
         targetPaths: { type: "array", items: { type: "string" } },
+        adoptWorktreeChanges: { type: "boolean", default: false },
+        keepWorktree: { type: "boolean", default: false },
         workspaceDir: { type: "string" },
         stateDir: { type: "string" },
       },
@@ -148,7 +204,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "flow_verify_gate",
     description:
-      "Trigger milestone or final heterogeneous blind verification on a frozen read-only worktree anchor with polluted-vendor avoidance, 2-strike forced re-brain, and monotonic defect circuit breaking.",
+      "Trigger milestone or final heterogeneous blind verification (or deep-water dual-worktree heterogeneous parallel race) with canonical workspace convergence, polluted-vendor avoidance, 2-strike forced re-brain, and monotonic defect circuit breaking.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -158,7 +214,13 @@ export const TOOL_DEFINITIONS = Object.freeze([
         scope: { type: "string", enum: ["milestone", "final"], default: "final" },
         hostClaim: { type: "string" },
         requiredLockIds: { type: "array", items: { type: "string" } },
-        autoRebrain: { type: "boolean", default: false },
+        autoRebrain: { type: "boolean" },
+        rebrainStrategy: { type: "string", enum: ["single", "parallel_race"] },
+        triggerParallelRace: { type: "boolean", default: false },
+        raceProblemBrief: { type: "string" },
+        raceCheckCommand: { type: "string" },
+        allowPeerCrossReview: { type: "boolean" },
+        externalWriteVendors: { type: "array", items: { type: "string" } },
         workspaceDir: { type: "string" },
         stateDir: { type: "string" },
       },
@@ -240,7 +302,22 @@ function validatePropValue(toolName, key, val, schema) {
   if (val === undefined) return;
   if (!schema || typeof schema !== "object") return;
 
-  if (schema.type === "string") {
+  if (Array.isArray(schema.type)) {
+    const ok = schema.type.some((t) => {
+      if (t === "string") return typeof val === "string";
+      if (t === "integer") return Number.isInteger(val);
+      if (t === "boolean") return typeof val === "boolean";
+      if (t === "array") return Array.isArray(val);
+      if (t === "object") return val !== null && typeof val === "object" && !Array.isArray(val);
+      return false;
+    });
+    if (!ok) {
+      throw makeRpcError(
+        -32602,
+        `Tool '${toolName}' argument '${key}' must match one of types [${schema.type.join(", ")}].`
+      );
+    }
+  } else if (schema.type === "string") {
     if (typeof val !== "string") {
       throw makeRpcError(-32602, `Tool '${toolName}' argument '${key}' must be a string.`);
     }
@@ -354,6 +431,15 @@ export class AgentFlowMcpServer {
     );
     this.onProgress = typeof onProgress === "function" ? onProgress : null;
     this.initialized = false;
+    this.mcpClientName = null;
+  }
+
+  _detectHostVendor(explicitHostVendor = null) {
+    return detectActiveHostVendor({
+      explicitHostVendor,
+      mcpClientName: this.mcpClientName,
+      env: this.env,
+    });
   }
 
   _resolveWorkspace(args = {}) {
@@ -363,14 +449,34 @@ export class AgentFlowMcpServer {
     return this.defaultWorkspaceDir || process.cwd();
   }
 
-  _resolveRunPaths(runId, args = {}) {
-    return resolveRunPaths({
+  _resolveRunExecutionContext(runId, args = {}) {
+    const effectiveStateDir = args.stateDir || this.stateDir;
+    const explicitCallerWs =
+      typeof args.workspaceDir === "string" && args.workspaceDir.trim()
+        ? path.resolve(args.workspaceDir)
+        : null;
+    const sealedCanonicalWs = peekSealedRunWorkspaceDir({
       runId,
-      stateDir: args.stateDir || this.stateDir,
-      workspaceDir: this._resolveWorkspace(args),
+      stateDir: effectiveStateDir,
       homeDir: this.homeDir,
       env: this.env,
     });
+    const canonicalWs = sealedCanonicalWs || explicitCallerWs || this._resolveWorkspace(args);
+    const runPaths = resolveRunPaths({
+      runId,
+      stateDir: effectiveStateDir,
+      workspaceDir: canonicalWs,
+      homeDir: this.homeDir,
+      env: this.env,
+    });
+    return {
+      runPaths,
+      callerWorkspaceDir: explicitCallerWs,
+    };
+  }
+
+  _resolveRunPaths(runId, args = {}) {
+    return this._resolveRunExecutionContext(runId, args).runPaths;
   }
 
   _resolveCollaborator(override, defaultFactory, ctx) {
@@ -466,22 +572,107 @@ export class AgentFlowMcpServer {
 
     if (toolName === "flow_anchor_seal") {
       const runId = args.runId || `flow_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
-      const runPaths = this._resolveRunPaths(runId, args);
+      const runPaths = resolveRunPaths({
+        runId,
+        stateDir: args.stateDir || this.stateDir,
+        workspaceDir: this._resolveWorkspace(args),
+        homeDir: this.homeDir,
+        env: this.env,
+      });
       return sealAnchorContractToRun(runPaths, args.contract, {
-        hostVendor: args.hostVendor || null,
+        hostVendor: this._detectHostVendor(args.hostVendor || null),
+        externalWriteVendors: args.externalWriteVendors || [],
         nowIso: new Date(Number(this.nowFn()) || Date.now()).toISOString(),
       });
     }
 
+    if (toolName === "flow_blueprint") {
+      const effectiveStateDir = args.stateDir || this.stateDir;
+      const ws = this._resolveWorkspace(args);
+      const nowIso = new Date(Number(this.nowFn()) || Date.now()).toISOString();
+
+      if (args.action === "save") {
+        return saveWorkflowBlueprint({
+          blueprintId: args.blueprintId || null,
+          name: args.name || args.blueprintId,
+          description: args.description || "",
+          aliases: args.aliases || [],
+          tags: args.tags || [],
+          intent: args.intent || null,
+          constraints: args.constraints || [],
+          forbiddenZones: args.forbiddenZones || [],
+          vendorConstraints: args.vendorConstraints || {},
+          exitCriteria: args.exitCriteria || [],
+          contract: args.contract || null,
+          toolScripts: args.toolScripts || {},
+          executionTopology: args.executionTopology || {},
+          overwrite: args.overwrite !== false,
+          workspaceDir: ws,
+          stateDir: effectiveStateDir,
+          homeDir: this.homeDir,
+          env: this.env,
+          nowIso,
+        });
+      }
+      if (args.action === "list") {
+        return listWorkflowBlueprints({
+          tag: args.tag || null,
+          query: args.query || null,
+          workspaceDir: ws,
+          stateDir: effectiveStateDir,
+          homeDir: this.homeDir,
+          env: this.env,
+        });
+      }
+      if (args.action === "get") {
+        return resolveWorkflowBlueprint(args.ref ?? args.blueprintId ?? args.name, {
+          workspaceDir: ws,
+          stateDir: effectiveStateDir,
+          homeDir: this.homeDir,
+          env: this.env,
+        });
+      }
+      if (args.action === "delete") {
+        return deleteWorkflowBlueprint(args.ref ?? args.blueprintId ?? args.name, {
+          workspaceDir: ws,
+          stateDir: effectiveStateDir,
+          homeDir: this.homeDir,
+          env: this.env,
+        });
+      }
+      if (args.action === "launch") {
+        return launchWorkflowBlueprint({
+          ref: args.ref ?? args.blueprintId ?? args.name,
+          runId: args.runId || null,
+          intentOverride: args.intentOverride ?? args.intent ?? null,
+          extraForbiddenZones: args.extraForbiddenZones ?? args.forbiddenZones ?? [],
+          hostVendor: this._detectHostVendor(args.hostVendor || null),
+          externalWriteVendors: args.externalWriteVendors || [],
+          workspaceDir: ws,
+          stateDir: effectiveStateDir,
+          homeDir: this.homeDir,
+          env: this.env,
+          nowIso,
+        });
+      }
+    }
+
     if (toolName === "flow_membrane_status") {
-      const runPaths = this._resolveRunPaths(args.runId, args);
+      const { runPaths, callerWorkspaceDir } = this._resolveRunExecutionContext(args.runId, args);
       const membrane = this._buildMembrane(runPaths, null);
+      if (Array.isArray(args.externalWriteVendors) && args.externalWriteVendors.length > 0) {
+        membrane.registerExternalWriteVendors(args.externalWriteVendors, {
+          source: "status_external_writers",
+        });
+      }
       let artifactAudit = null;
       if (args.auditArtifacts === true) {
         artifactAudit = membrane.auditPostUnlockArtifacts({ mode: "revoke" });
       }
       const state = loadRunState(runPaths);
-      const capabilitySurface = state.anchorContract?.sealed ? membrane.getCapabilitySurface() : null;
+      const capabilitySurface = state.anchorContract?.sealed
+        ? membrane.getCapabilitySurface({ callerWorkspaceDir })
+        : null;
       return {
         ok: true,
         runId: state.runId,
@@ -501,36 +692,42 @@ export class AgentFlowMcpServer {
     }
 
     if (toolName === "flow_tool_invoke") {
-      const runPaths = this._resolveRunPaths(args.runId, args);
+      const { runPaths, callerWorkspaceDir } = this._resolveRunExecutionContext(args.runId, args);
       const worktreeManager = this._buildWorktreeManager(runPaths);
       const membrane = this._buildMembrane(runPaths, worktreeManager);
       return membrane.invokeManagedTool({
         lockId: args.lockId,
-        toolName: args.toolName,
+        toolName: args.toolName || null,
         args: args.args || {},
         targetPaths: args.targetPaths || [],
         actorRole: args.actorRole || "host",
         actorVendor: args.actorVendor || null,
         receiptId: args.receiptId || null,
+        callerWorkspaceDir,
+        externalWriteVendors: args.externalWriteVendors || [],
       });
     }
 
     if (toolName === "flow_dispatch_subtask") {
-      const runPaths = this._resolveRunPaths(args.runId, args);
-      const membrane = this._buildMembrane(runPaths, null);
+      const { runPaths } = this._resolveRunExecutionContext(args.runId, args);
+      const worktreeManager = this._buildWorktreeManager(runPaths);
+      const membrane = this._buildMembrane(runPaths, worktreeManager);
       return membrane.dispatchAutonomousSubtask({
         prompt: args.prompt,
         systemPrompt: args.systemPrompt ?? null,
-        isolationMode: args.isolationMode || "read-only",
-        roleId: args.roleId || "researcher",
+        isolationMode: args.isolationMode ?? null,
+        roleId: args.roleId ?? null,
         tier: args.tier ?? null,
+        preferredVendor: args.preferredVendor ?? null,
         targetOverride: args.targetOverride ?? null,
         targetPaths: args.targetPaths || [],
+        adoptWorktreeChanges: args.adoptWorktreeChanges === true,
+        keepWorktree: args.keepWorktree === true,
       });
     }
 
     if (toolName === "flow_verify_gate") {
-      const runPaths = this._resolveRunPaths(args.runId, args);
+      const { runPaths, callerWorkspaceDir } = this._resolveRunExecutionContext(args.runId, args);
       const worktreeManager = this._buildWorktreeManager(runPaths);
       const membrane = this._buildMembrane(runPaths, worktreeManager);
       const criticHub = this._buildCriticHub(runPaths, worktreeManager);
@@ -539,7 +736,15 @@ export class AgentFlowMcpServer {
         scope: args.scope || "final",
         hostClaim: args.hostClaim || "",
         requiredLockIds: args.requiredLockIds ?? null,
-        autoRebrain: args.autoRebrain === true,
+        autoRebrain: typeof args.autoRebrain === "boolean" ? args.autoRebrain : null,
+        rebrainStrategy: args.rebrainStrategy || null,
+        triggerParallelRace: args.triggerParallelRace === true,
+        raceProblemBrief: args.raceProblemBrief ?? null,
+        raceCheckCommand: args.raceCheckCommand ?? null,
+        allowPeerCrossReview:
+          typeof args.allowPeerCrossReview === "boolean" ? args.allowPeerCrossReview : null,
+        callerWorkspaceDir,
+        externalWriteVendors: args.externalWriteVendors || [],
       });
     }
 
@@ -607,6 +812,9 @@ export class AgentFlowMcpServer {
     try {
       if (method === "initialize") {
         this.initialized = true;
+        if (typeof params?.clientInfo?.name === "string" && params.clientInfo.name.trim()) {
+          this.mcpClientName = params.clientInfo.name.trim();
+        }
         return {
           jsonrpc: "2.0",
           id,

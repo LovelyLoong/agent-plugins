@@ -6,7 +6,7 @@
  * Module: plugins/agent-flow/cli.mjs
  * Owner: Wave 2A (`membrane`)
  * Sole State Sovereignty:
- *   Structured JSON CLI entrypoint (`agent-flow` v2.0.0) mirroring the 9 MCP
+ *   Structured JSON CLI entrypoint (`agent-flow` v2.0.0) mirroring the 10 MCP
  *   control-plane operations plus `help` and environment `doctor` diagnostics.
  * Strict Non-Goals:
  *   - NEVER embed business rules or bypass CapabilityMembrane / StateMachine.
@@ -30,7 +30,17 @@ import { AgentFlowMcpServer } from "./mcp-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const BOOLEAN_FLAGS = new Set(["help", "audit-artifacts", "auto-rebrain", "override-self-check"]);
+const BOOLEAN_FLAGS = new Set([
+  "help",
+  "audit-artifacts",
+  "auto-rebrain",
+  "parallel-race",
+  "allow-peer-cross-review",
+  "override-self-check",
+  "overwrite",
+  "adopt-worktree",
+  "keep-worktree",
+]);
 
 export function parseCliArgs(argv = []) {
   const positionals = [];
@@ -134,6 +144,7 @@ export async function runCli(argv = [], opts = {}) {
       commands: [
         "help",
         "doctor",
+        "blueprint",
         "anchor-compile",
         "anchor-seal",
         "status",
@@ -203,6 +214,63 @@ export async function runCli(argv = [], opts = {}) {
     nowFn: opts.nowFn || Date.now,
   });
 
+  const explicitWorkspaceArg =
+    typeof flags.workspace === "string" ? path.resolve(flags.workspace) : undefined;
+
+  if (command === "blueprint") {
+    const action = typeof flags.action === "string" ? flags.action : positionals[0] || "list";
+    const ref = flags.ref !== undefined ? flags.ref : positionals[1];
+    const contract =
+      typeof flags["contract-file"] === "string"
+        ? loadJsonFileFlag(flags["contract-file"], "contract-file")
+        : parseJsonFlag(flags.contract, "contract", undefined);
+    const toolScripts =
+      typeof flags["tool-scripts-file"] === "string"
+        ? loadJsonFileFlag(flags["tool-scripts-file"], "tool-scripts-file")
+        : parseJsonFlag(flags["tool-scripts"], "tool-scripts", undefined);
+    const executionTopology = parseJsonFlag(flags.topology, "topology", undefined);
+
+    return server.invokeTool(
+      "flow_blueprint",
+      stripUndefined({
+        action,
+        ref: ref !== undefined ? String(ref) : undefined,
+        blueprintId: typeof flags.id === "string" ? flags.id : undefined,
+        name: typeof flags.name === "string" ? flags.name : undefined,
+        description: typeof flags.description === "string" ? flags.description : undefined,
+        aliases: parseJsonFlag(flags.aliases, "aliases", undefined),
+        tags: parseJsonFlag(flags.tags, "tags", undefined),
+        intent: typeof flags.intent === "string" ? flags.intent : undefined,
+        constraints: parseJsonFlag(flags.constraints, "constraints", undefined),
+        forbiddenZones: parseJsonFlag(flags["forbidden-zones"], "forbidden-zones", undefined),
+        vendorConstraints: parseJsonFlag(flags["vendor-constraints"], "vendor-constraints", undefined),
+        exitCriteria: parseJsonFlag(flags["exit-criteria"], "exit-criteria", undefined),
+        contract,
+        toolScripts,
+        executionTopology,
+        overwrite: typeof flags.overwrite === "boolean" ? flags.overwrite : undefined,
+        tag: typeof flags.tag === "string" ? flags.tag : undefined,
+        query: typeof flags.query === "string" ? flags.query : undefined,
+        runId: typeof flags.run === "string" ? flags.run : undefined,
+        intentOverride:
+          typeof flags["intent-override"] === "string" ? flags["intent-override"] : undefined,
+        extraForbiddenZones: parseJsonFlag(
+          flags["extra-forbidden-zones"],
+          "extra-forbidden-zones",
+          undefined
+        ),
+        hostVendor: typeof flags["host-vendor"] === "string" ? flags["host-vendor"] : undefined,
+        externalWriteVendors: parseJsonFlag(
+          flags["external-write-vendors"],
+          "external-write-vendors",
+          undefined
+        ),
+        workspaceDir,
+        stateDir,
+      })
+    );
+  }
+
   if (command === "status") {
     const runId = typeof flags.run === "string" ? flags.run : positionals[0];
     return server.invokeTool(
@@ -210,7 +278,12 @@ export async function runCli(argv = [], opts = {}) {
       stripUndefined({
         runId,
         auditArtifacts: flags["audit-artifacts"] === true,
-        workspaceDir,
+        externalWriteVendors: parseJsonFlag(
+          flags["external-write-vendors"],
+          "external-write-vendors",
+          undefined
+        ),
+        workspaceDir: explicitWorkspaceArg,
         stateDir,
       })
     );
@@ -267,6 +340,11 @@ export async function runCli(argv = [], opts = {}) {
         runId: typeof flags.run === "string" ? flags.run : undefined,
         contract,
         hostVendor: typeof flags["host-vendor"] === "string" ? flags["host-vendor"] : undefined,
+        externalWriteVendors: parseJsonFlag(
+          flags["external-write-vendors"],
+          "external-write-vendors",
+          undefined
+        ),
         workspaceDir,
         stateDir,
       })
@@ -285,7 +363,12 @@ export async function runCli(argv = [], opts = {}) {
         actorRole: typeof flags["actor-role"] === "string" ? flags["actor-role"] : undefined,
         actorVendor: typeof flags["actor-vendor"] === "string" ? flags["actor-vendor"] : undefined,
         receiptId: typeof flags["receipt-id"] === "string" ? flags["receipt-id"] : undefined,
-        workspaceDir,
+        externalWriteVendors: parseJsonFlag(
+          flags["external-write-vendors"],
+          "external-write-vendors",
+          undefined
+        ),
+        workspaceDir: explicitWorkspaceArg,
         stateDir,
       })
     );
@@ -298,12 +381,18 @@ export async function runCli(argv = [], opts = {}) {
         runId: typeof flags.run === "string" ? flags.run : positionals[0],
         prompt: typeof flags.prompt === "string" ? flags.prompt : positionals[1],
         systemPrompt: typeof flags["system-prompt"] === "string" ? flags["system-prompt"] : undefined,
-        isolationMode: typeof flags.isolation === "string" ? flags.isolation : "read-only",
+        isolationMode: typeof flags.isolation === "string" ? flags.isolation : undefined,
         roleId: typeof flags.role === "string" ? flags.role : undefined,
         tier: typeof flags.tier === "string" ? flags.tier : undefined,
+        preferredVendor:
+          typeof flags["preferred-vendor"] === "string" ? flags["preferred-vendor"] : undefined,
         targetOverride: typeof flags.target === "string" ? flags.target : undefined,
         targetPaths: parseJsonFlag(flags["target-paths"], "target-paths", undefined),
-        workspaceDir,
+        adoptWorktreeChanges:
+          typeof flags["adopt-worktree"] === "boolean" ? flags["adopt-worktree"] : undefined,
+        keepWorktree:
+          typeof flags["keep-worktree"] === "boolean" ? flags["keep-worktree"] : undefined,
+        workspaceDir: explicitWorkspaceArg,
         stateDir,
       })
     );
@@ -317,8 +406,25 @@ export async function runCli(argv = [], opts = {}) {
         scope: typeof flags.scope === "string" ? flags.scope : "final",
         hostClaim: typeof flags.claim === "string" ? flags.claim : undefined,
         requiredLockIds: parseJsonFlag(flags["required-locks"], "required-locks", undefined),
-        autoRebrain: flags["auto-rebrain"] === true,
-        workspaceDir,
+        autoRebrain:
+          typeof flags["auto-rebrain"] === "boolean" ? flags["auto-rebrain"] : undefined,
+        rebrainStrategy:
+          typeof flags["rebrain-strategy"] === "string" ? flags["rebrain-strategy"] : undefined,
+        triggerParallelRace: flags["parallel-race"] === true,
+        raceProblemBrief:
+          typeof flags["race-brief"] === "string" ? flags["race-brief"] : undefined,
+        raceCheckCommand:
+          typeof flags["race-command"] === "string" ? flags["race-command"] : undefined,
+        allowPeerCrossReview:
+          typeof flags["allow-peer-cross-review"] === "boolean"
+            ? flags["allow-peer-cross-review"]
+            : undefined,
+        externalWriteVendors: parseJsonFlag(
+          flags["external-write-vendors"],
+          "external-write-vendors",
+          undefined
+        ),
+        workspaceDir: explicitWorkspaceArg,
         stateDir,
       })
     );

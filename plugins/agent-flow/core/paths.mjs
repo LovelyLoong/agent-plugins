@@ -303,3 +303,66 @@ export function resolveRunPaths({
     worktreeRunDir,
   };
 }
+
+/**
+ * Resolves and validates the external tamper-safe Blueprint Registry directory
+ * (`<stateBaseDir>/blueprints/`), ensuring saved workflow blueprints and pinned
+ * verification script digests live strictly outside any agent-writable repo or worktree.
+ */
+export function resolveBlueprintStorePaths({
+  stateDir = null,
+  workspaceDir = null,
+  homeDir = os.homedir(),
+  env = process.env,
+  extraForbiddenRoots = [],
+} = {}) {
+  const stateBaseDir = resolveStateBaseDir({ stateDir, homeDir, env });
+  const blueprintsDir = path.resolve(path.join(stateBaseDir, "blueprints"));
+
+  if (workspaceDir) {
+    const absWs = path.resolve(String(workspaceDir));
+    const gitRoots = resolveGitRoots(absWs);
+    // 防退化因果说明: 工作流蓝图目录必须与运行态同样置于代码仓与所有关联 Git worktree 之外，防止执行体私自篡改蓝图门锁或脚本校验指纹。
+    assertStateDirOutsideWorkspace(blueprintsDir, absWs, {
+      extraForbiddenRoots,
+      knownGitRoots: gitRoots,
+    });
+  }
+
+  return {
+    stateBaseDir,
+    blueprintsDir,
+    indexPath: path.join(blueprintsDir, "index.json"),
+  };
+}
+
+/**
+ * Peeks at an existing run's sealed canonical `workspaceDir` from external `state.json`
+ * without mutating state. Returns `null` if the run does not exist yet.
+ */
+export function peekSealedRunWorkspaceDir({
+  runId,
+  stateDir = null,
+  homeDir = os.homedir(),
+  env = process.env,
+} = {}) {
+  if (!runId) return null;
+  let safeRunId;
+  try {
+    safeRunId = assertSafeId(runId, "runId");
+  } catch {
+    return null;
+  }
+  const stateBaseDir = resolveStateBaseDir({ stateDir, homeDir, env });
+  const statePath = path.resolve(path.join(stateBaseDir, "runs", safeRunId, "state.json"));
+  if (!isPathInsideRoot(statePath, path.join(stateBaseDir, "runs"))) return null;
+  if (!fs.existsSync(statePath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(statePath, "utf8").replace(/^\uFEFF/, ""));
+    return typeof raw?.workspaceDir === "string" && raw.workspaceDir.trim()
+      ? path.resolve(raw.workspaceDir)
+      : null;
+  } catch {
+    return null;
+  }
+}

@@ -36,6 +36,7 @@ import { assertSafeId } from "../core/paths.mjs";
 import {
   FLOW_STATES,
   FLOW_SUBPHASES,
+  INDEPENDENCE_POLICIES,
   TOKEN_STATES,
   checkStrictMonotonicDecrease,
   loadRunState,
@@ -54,6 +55,10 @@ import {
   readSpine,
   writeEvidenceDrawer,
 } from "../core/ledger-store.mjs";
+import {
+  executeDefaultManagedTool,
+  resolveWorkspaceConvergenceContext,
+} from "../membrane/capability-membrane.mjs";
 
 const MAX_HANDOVER_BRIEF_CHARS = 3500;
 const MAX_SPINE_ENTRIES_IN_DOSSIER = 40;
@@ -704,11 +709,84 @@ export class HeterogeneousScheduler {
     hostClaim = "",
     requiredLockIds = null,
     roleId = "reviewer",
-    autoRebrain = false,
+    autoRebrain = null,
+    rebrainStrategy = null,
+    triggerParallelRace = false,
+    raceProblemBrief = null,
+    raceCheckCommand = null,
+    allowPeerCrossReview = null,
+    callerWorkspaceDir = null,
+    externalWriteVendors = [],
     oldSessionTerminator = null,
     auditMode = "revoke",
   } = {}) {
     this._requireReady();
+
+    const preState = loadRunState(this.runPaths);
+    const workspaceContext = resolveWorkspaceConvergenceContext(
+      preState.workspaceDir || this.runPaths.workspaceDir,
+      callerWorkspaceDir
+    );
+    // 防退化因果说明: 宿主 Harness 子工作区（Claude Code --worktree / Gemini Swarm share,branch / Orca 子副本）未合入封板主工作区前严禁直接提请盲审门，防止考官审验孤立分支造成主工作区假通关。
+    if (!workspaceContext.isCanonicalWorkspace) {
+      return {
+        ok: false,
+        verdict: "FAIL",
+        code: "CHILD_WORKSPACE_UNMERGED",
+        error: `Cannot request '${scope}' verification from unmerged child/sibling workspace '${workspaceContext.callerWorkspaceDir}'. Merge changes into canonical workspace '${workspaceContext.canonicalWorkspaceDir}' first.`,
+        status: preState.status,
+        scope,
+        workspaceContext,
+      };
+    }
+
+    if (
+      preState.status === FLOW_STATES.AUTONOMOUS &&
+      Array.isArray(externalWriteVendors) &&
+      externalWriteVendors.length > 0
+    ) {
+      const regIso = this._nowIso();
+      for (const rawExt of externalWriteVendors) {
+        const normExt = normalizeVendor(rawExt);
+        if (normExt) {
+          recordWritePollutedVendor(this.runPaths, {
+            vendor: normExt,
+            actorRole: "external_harness_worker",
+            action: "verify_gate_external_write_attestation",
+            nowIso: regIso,
+          });
+        }
+      }
+    }
+
+    const curTopo = loadRunState(this.runPaths).anchorContract?.executionTopology || null;
+    const effectiveAllowPeerCrossReview =
+      allowPeerCrossReview === true ||
+      (allowPeerCrossReview === null &&
+        curTopo?.independencePolicy === INDEPENDENCE_POLICIES.ADAPTIVE_PEER_CROSS_REVIEW);
+    const effectiveAutoRebrain =
+      autoRebrain === true || (autoRebrain === null && curTopo?.autoRebrain === true);
+    const effectiveRebrainStrategy =
+      rebrainStrategy || curTopo?.rebrainStrategy || "single";
+    const allowSingleVendorCleanroom =
+      curTopo?.independencePolicy === INDEPENDENCE_POLICIES.SINGLE_VENDOR_CLEANROOM_FALLBACK;
+
+    if (triggerParallelRace === true) {
+      const curState = loadRunState(this.runPaths);
+      const brief =
+        (typeof raceProblemBrief === "string" && raceProblemBrief.trim()) ||
+        (typeof hostClaim === "string" && hostClaim.trim()) ||
+        curState.anchorContract?.intentSummary ||
+        "Resolve deep-water bottleneck across isolated sibling worktrees.";
+      return this.runParallelRace({
+        problemBrief: brief,
+        objectiveToolCheck: raceCheckCommand ? undefined : "auto",
+        raceCheckCommand,
+        reserveCleanVerifier: !effectiveAllowPeerCrossReview,
+        allowPeerCrossReview: effectiveAllowPeerCrossReview,
+      });
+    }
+
     const nowIso = this._nowIso();
 
     // 1. Audit post-unlock artifact fingerprints before opening verification gate
@@ -774,6 +852,7 @@ export class HeterogeneousScheduler {
         roleId,
         isolationMode: "read-only",
         requireCleanVendor: !allowSelfCheckOverride,
+        allowSingleVendorCleanroom,
         writePollutedVendors: state.writePollutedVendors || [],
         reviewReceipt: true,
         metadata: {
@@ -1105,15 +1184,53 @@ export class HeterogeneousScheduler {
       nowIso: finishNowIso,
     });
 
-    if (outcome.rebrainRequired === true && autoRebrain === true) {
-      // 防退化因果说明: 连续两次在验收门被驳回且开启自动换脑时，严禁原宿主继续打第 3 次补丁，必须立即触发冷启动异构换脑与净室复位（Breaker #2a / Redline #5）。
-      const rebrainResult = await this.triggerForcedRebrain({
-        failureDigest: {
+    if (outcome.rebrainRequired === true && effectiveAutoRebrain === true) {
+      // 防退化因果说明: 连续两次在验收门被驳回且开启自动换脑时，严禁原宿主继续打第 3 次补丁，必须立即触发冷启动异构换脑或双副本平行赛马与净室复位（Breaker #2a & #2b / Redline #5 & #6）。
+      const failureDigest = {
+        blockingDefectCount: parsedVerdict.blockingDefectCount,
+        blockingDefects: parsedVerdict.blockingDefects,
+        summary: parsedVerdict.summary,
+        evidenceId: verdictDrawer.evidenceId,
+      };
+
+      if (effectiveRebrainStrategy === "parallel_race") {
+        const curState = loadRunState(this.runPaths);
+        const brief =
+          (typeof raceProblemBrief === "string" && raceProblemBrief.trim()) ||
+          this._distillOnePageHandoverBrief({
+            state: curState,
+            resetAnchor: null,
+            failureDigest,
+          });
+        const raceResult = await this.runParallelRace({
+          problemBrief: brief,
+          objectiveToolCheck: raceCheckCommand ? undefined : "auto",
+          raceCheckCommand,
+          reserveCleanVerifier: !effectiveAllowPeerCrossReview,
+          allowPeerCrossReview: effectiveAllowPeerCrossReview,
+        });
+        return {
+          ok: false,
+          verdict: "FAIL",
+          scope,
+          status: raceResult.status || FLOW_STATES.AUTONOMOUS,
+          verifierVendor,
+          verifierTarget,
           blockingDefectCount: parsedVerdict.blockingDefectCount,
           blockingDefects: parsedVerdict.blockingDefects,
           summary: parsedVerdict.summary,
           evidenceId: verdictDrawer.evidenceId,
-        },
+          monotonicCheck: outcome.monotonicCheck,
+          rebrainRequired: true,
+          rebrainTriggered: true,
+          rebrainStrategy: "parallel_race",
+          parallelRaceResult: raceResult,
+          circuitBreakerTripped: Boolean(raceResult.circuitBreakerTripped),
+        };
+      }
+
+      const rebrainResult = await this.triggerForcedRebrain({
+        failureDigest,
         oldSessionTerminator,
       });
 
@@ -1131,6 +1248,7 @@ export class HeterogeneousScheduler {
         monotonicCheck: outcome.monotonicCheck,
         rebrainRequired: true,
         rebrainTriggered: true,
+        rebrainStrategy: "single",
         rebrainResult,
         circuitBreakerTripped: false,
       };
@@ -1533,22 +1651,49 @@ export class HeterogeneousScheduler {
   async runParallelRace({
     problemBrief,
     objectiveToolCheck,
+    raceCheckCommand = null,
     sourceAnchorId = null,
     roleId = "implementer",
     verifierRoleId = "reviewer",
     reserveCleanVerifier = true,
+    allowPeerCrossReview = false,
   } = {}) {
     this._requireReady();
     if (!problemBrief || typeof problemBrief !== "string" || !problemBrief.trim()) {
       throw createCodedError("INVALID_RACE_CONFIG", "runParallelRace requires a non-empty problemBrief.");
     }
-    if (typeof objectiveToolCheck !== "function") {
-      throw createCodedError(
-        "INVALID_RACE_CONFIG",
-        "runParallelRace requires an objectiveToolCheck function."
-      );
+
+    let resolvedToolCheck = objectiveToolCheck;
+    if (typeof resolvedToolCheck !== "function") {
+      if (typeof raceCheckCommand === "string" && raceCheckCommand.trim()) {
+        const cleanCmd = raceCheckCommand.trim();
+        resolvedToolCheck = async ({ worktreePath }) =>
+          executeDefaultManagedTool({
+            toolName: "race.objective_check",
+            args: { command: cleanCmd },
+            workspaceDir: worktreePath,
+          });
+      } else if (resolvedToolCheck === "auto") {
+        resolvedToolCheck = async ({ worktreePath }) => {
+          const snap = computeWorkspaceDiffSnapshot(worktreePath);
+          if (snap.isGitRepo && !snap.hasChanges) {
+            return {
+              ok: false,
+              code: "NO_WORKSPACE_CHANGES",
+              error: "Parallel racer produced zero workspace modifications.",
+            };
+          }
+          return { ok: true, passed: true, diffHash: snap.diffHash, effectiveLines: snap.effectiveLines };
+        };
+      } else {
+        throw createCodedError(
+          "INVALID_RACE_CONFIG",
+          "runParallelRace requires an objectiveToolCheck function or raceCheckCommand."
+        );
+      }
     }
 
+    const effectiveReserveClean = allowPeerCrossReview === true ? false : Boolean(reserveCleanVerifier);
     const startNowIso = this._nowIso();
 
     // 1. Transition `autonomous(orchestrating) -> autonomous(rebraining)` with parallelRace flag
@@ -1565,14 +1710,14 @@ export class HeterogeneousScheduler {
 
       // 2. Select 2 distinct heterogeneous vendors while prioritizing already-polluted vendors as racers
       //    so an unpolluted 3rd vendor remains strictly clean for 3rd-party blind review!
-      // 防退化因果说明: 将已有写污染厂商优先排入赛马选手席，可最大限度保留纯净第三厂商给赛马盲审考官；若预留后仍无纯净第三考官则 fail-closed 拒绝裸跑（Redline #4 & #6）。
+      // 防退化因果说明: 将已有写污染厂商优先排入赛马选手席，可最大限度保留纯净第三厂商给赛马盲审考官；在双厂商交叉盲审模式（allowPeerCrossReview）下则严格禁止任何参赛分支自审（Redline #4 & #6）。
       const pairSel = this.dispatchAdapter.selectDistinctHeterogeneousPair({
         workspaceDir: this.runPaths.workspaceDir,
         roleId,
         writePollutedVendors: [],
         preferredVendors: existingPolluted,
-        reserveCleanCount: reserveCleanVerifier ? 1 : 0,
-        strictReserveClean: Boolean(reserveCleanVerifier),
+        reserveCleanCount: effectiveReserveClean ? 1 : 0,
+        strictReserveClean: effectiveReserveClean,
       });
 
       const racers = pairSel.pair;
@@ -1580,19 +1725,20 @@ export class HeterogeneousScheduler {
         ...new Set([...existingPolluted, ...racers.map((c) => c.vendor)]),
       ].sort(codepointCmp);
 
-      if (reserveCleanVerifier) {
-        const cleanCheck = this.dispatchAdapter.resolveCleanVendorCandidates({
-          workspaceDir: this.runPaths.workspaceDir,
-          roleId: verifierRoleId,
-          writePollutedVendors: allRacePollutedVendors,
-        });
-        if (!cleanCheck.ok || cleanCheck.cleanCandidates.length === 0) {
-          throw createCodedError(
-            "NO_CLEAN_HETEROGENEOUS_VENDOR",
-            `Parallel race requires a clean 3rd-party blind verifier outside [${allRacePollutedVendors.join(", ")}].`,
-            { pollutedVendors: allRacePollutedVendors }
-          );
-        }
+      let hasCleanThirdParty = false;
+      const thirdPartyCheck = this.dispatchAdapter.resolveCleanVendorCandidates({
+        workspaceDir: this.runPaths.workspaceDir,
+        roleId: verifierRoleId,
+        writePollutedVendors: allRacePollutedVendors,
+      });
+      hasCleanThirdParty = Boolean(thirdPartyCheck.ok && thirdPartyCheck.cleanCandidates.length > 0);
+
+      if (effectiveReserveClean && !hasCleanThirdParty) {
+        throw createCodedError(
+          "NO_CLEAN_HETEROGENEOUS_VENDOR",
+          `Parallel race requires a clean 3rd-party blind verifier outside [${allRacePollutedVendors.join(", ")}].`,
+          { pollutedVendors: allRacePollutedVendors }
+        );
       }
 
       // 3. Spawn 2 isolated sibling worktrees from the cleanroom anchor snapshot
@@ -1684,7 +1830,7 @@ export class HeterogeneousScheduler {
           report.dispatchOk = true;
 
           // Step 4b: Run objective tool check on this isolated worktree
-          const rawToolRes = await objectiveToolCheck({
+          const rawToolRes = await resolvedToolCheck({
             branch,
             branchId: branch.branchId,
             anchor: branch.anchor,
@@ -1714,13 +1860,19 @@ export class HeterogeneousScheduler {
             return report;
           }
 
-          // Step 4c: Clean 3rd-party heterogeneous blind review strictly excluding writePollutedVendors ∪ [racerA, racerB]
-          // 防退化因果说明: 平行赛马分支即使通过客观工具校验，仍必须经严格排除写污染集与双参赛厂商的纯净第三厂商盲审签字后方可胜出（Redline #4 & #6）。
+          // Step 4c: Clean heterogeneous blind review (3rd-party clean vendor when available;
+          //          strictly cross-branch peer blind review excluding `candidate.vendor` when `allowPeerCrossReview=true` in 2-vendor setups)
+          // 防退化因果说明: 平行赛马分支必须经异构只读盲审签字后方可胜出；优先选用纯净第三厂商，双厂商交叉盲审模式下强制排除本分支执笔厂商（[candidate.vendor]），物理杜绝任何分支自我裁判（Redline #4 & #6）。
           const branchDossier = this.buildVerificationDossier({
             scope: "race_branch",
             anchor: branch.anchor,
             hostClaim: dispatchResult.outputText || "",
           });
+
+          const branchPollutedVendors =
+            !hasCleanThirdParty && allowPeerCrossReview === true
+              ? [candidate.vendor]
+              : allRacePollutedVendors;
 
           const reviewRes = await this.dispatchAdapter.dispatchIsolatedAgent(
             branch.anchor.path,
@@ -1730,7 +1882,7 @@ export class HeterogeneousScheduler {
               roleId: verifierRoleId,
               isolationMode: "read-only",
               requireCleanVendor: true,
-              writePollutedVendors: allRacePollutedVendors,
+              writePollutedVendors: branchPollutedVendors,
               reviewReceipt: true,
               abortSignal: signal,
               metadata: {

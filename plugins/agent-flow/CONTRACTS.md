@@ -28,7 +28,7 @@ Wave 2 workers run in parallel (`workspace:"share"`) and MUST ONLY edit files in
 | Wave / Owner | Exclusive File Partition |
 |---|---|
 | **Wave 1 (`architect`)** | `CONTRACTS.md`, `plugin.json`, `.claude-plugin/plugin.json`, `core/paths.mjs`, `core/dispatch-adapter.mjs`, `core/state-machine.mjs`, `core/ledger-store.mjs`, `tests/foundation.test.mjs`, initial Wave 2 stubs & v2 shells |
-| **Wave 2A (`membrane`)** | `membrane/anchor-compiler.mjs`, `membrane/capability-membrane.mjs`, `mcp-server.mjs`, `cli.mjs`, `tests/membrane.test.mjs` |
+| **Wave 2A (`membrane`)** | `membrane/anchor-compiler.mjs`, `membrane/blueprint-registry.mjs`, `membrane/capability-membrane.mjs`, `mcp-server.mjs`, `cli.mjs`, `tests/membrane.test.mjs` |
 | **Wave 2B (`scheduler`)** | `worktree/anchor-manager.mjs`, `scheduler/heterogeneous-scheduler.mjs`, `tests/scheduler.test.mjs` |
 | **Wave 2C (`governance`)** | `governance/causal-ledger.mjs`, `governance/ruling-critic-hub.mjs`, `skills/agent-flow/SKILL.md`, `README.md`, `tests/governance.test.mjs` |
 | **Wave 3 (`redteam`)** | `tests/adversarial-eight.test.mjs`, `tests/run-all.mjs` |
@@ -50,6 +50,9 @@ Wave 2 workers run in parallel (`workspace:"share"`) and MUST ONLY edit files in
 - **On-Disk External Layout**:
   ```text
   <stateBaseDir>/
+  ├── blueprints/
+  │   ├── index.json                  # Monotonic numeric blueprintNo + slug/alias registry
+  │   └── <blueprintId>.json          # Role-free reusable workflow blueprint + pinned toolScripts
   ├── runs/<runId>/
   │   ├── state.json                  # Atomic Stateful Capability Token Ledger + 5-state lifecycle
   │   ├── spine.jsonl                 # Layer 1: Hash-chained bounded Causal Inflection Spine
@@ -210,35 +213,49 @@ Wave 2 workers run in parallel (`workspace:"share"`) and MUST ONLY edit files in
 - `reviseAnchorDraft(draft, { addLocks = [], removeLockIds = [], updateLocks = {}, addForbiddenZones = [], removeForbiddenZones = [], updateVendorConstraints = null, updateExitCriteria = null }) -> AnchorDraft`
 - `compileMinimumSemanticAssertion(lock) -> SemanticAssertion`
 - `validateAnchorContract(contract) -> { valid: boolean, errors: string[], warnings: string[] }`
-- `sealAnchorContractToRun(runPaths, contract, { hostVendor = null, nowIso } = {}) -> { ok, state, spineRecord, contractEvidenceId }`
+- `sealAnchorContractToRun(runPaths, contract, { hostVendor = null, externalWriteVendors = [], nowIso } = {}) -> { ok, state, spineRecord, contractEvidenceId }`
+
+#### `membrane/blueprint-registry.mjs`
+- `assertZeroPersonaRoleplay(spec) -> void` (throws `PERSONA_ROLEPLAY_FORBIDDEN` on theatrical subagent role-play definitions)
+- `normalizeToolScripts(rawScripts, { workspaceDir = null } = {}) -> Record<scriptId, ToolScriptSpec>`
+- `verifyPinnedToolScripts(toolScripts, workspaceDir) -> { ok: boolean, verifiedScripts }` (throws `TOOL_SCRIPT_MISSING` or `TOOL_SCRIPT_TAMPERED`)
+- `normalizeExecutionTopology(rawTopo) -> ExecutionTopology` (`harnessMode: "universal"`, `childWorkspacePolicy: "merge_before_gate"`, `subtaskIsolationDefault`, `independencePolicy`)
+- `saveWorkflowBlueprint(opts) -> { ok, created, blueprint }`
+- `listWorkflowBlueprints(opts) -> { ok, count, blueprints }`
+- `resolveWorkflowBlueprint(ref, opts) -> { ok, blueprint }` (resolves numeric `1` / `"#1"` / `"bp-1"`, `blueprintId`, or case-insensitive `name` / `aliases`)
+- `deleteWorkflowBlueprint(ref, opts) -> { ok, deleted, blueprintNo, blueprintId, name }`
+- `launchWorkflowBlueprint(opts) -> { ok, runId, blueprint, verifiedScripts, state, spineRecord, contractEvidenceId }`
 
 #### `membrane/capability-membrane.mjs`
+- `resolveWorkspaceConvergenceContext(canonicalWorkspaceDir, callerWorkspaceDir = null) -> { canonicalWorkspaceDir, callerWorkspaceDir, isCanonicalWorkspace, pendingMergeToCanonicalRequired }`
 - `class CapabilityMembrane({ runPaths, toolExecutor = null, dispatchAdapter = null, worktreeManager = null, nowFn = Date.now })`:
-  - `getCapabilitySurface() -> { runId, status, subPhase, unlockedTools, lockedTools, openAutonomousCapabilities, tokens, forbiddenZones, vendorConstraints, entropyBudget, activeRedFlags }`
+  - `getCapabilitySurface({ callerWorkspaceDir = null } = {}) -> { runId, status, subPhase, unlockedTools, lockedTools, openAutonomousCapabilities, tokens, forbiddenZones, vendorConstraints, entropyBudget, activeRedFlags, blueprintRef, toolScriptIds, executionTopology, workspaceContext }`
+  - `registerExternalWriteVendors(vendors = [], { source = "external_harness" } = {}) -> { ok, addedVendors, writePollutedVendors }`
   - `checkToolAccess({ toolName, lockId = null, args = {}, targetPaths = [], actorRole = "host", actorVendor = null }) -> { allowed, code, reason, openAutonomousZone, missingLockIds, lockId }`
   - `evaluateSemanticAssertion(lock, { args = {}, result = {}, receipt = null }) -> { passed, isGamingAttempt, violations }`
-  - `invokeManagedTool({ lockId, toolName, args = {}, targetPaths = [], actorRole = "host", actorVendor = null, receiptId = null, createCleanroomOnUnlock = true }) -> Promise<{ ok, unlocked, code, token, evidenceId, cleanroomAnchor, entropyBudget, circuitBreakerTripped, violations }>`
-  - `dispatchAutonomousSubtask({ prompt, systemPrompt = null, isolationMode = "read-only", roleId = "researcher", tier = null, targetOverride = null, targetPaths = [], actorVendor = null }) -> Promise<{ ok, target, vendor, outputText, parsedOutput, evidenceId, pollutedVendors }>`
+  - `invokeManagedTool({ lockId, toolName = null, args = {}, targetPaths = [], actorRole = "host", actorVendor = null, receiptId = null, callerWorkspaceDir = null, externalWriteVendors = [], createCleanroomOnUnlock = true }) -> Promise<{ ok, unlocked, code, token, evidenceId, cleanroomAnchor, entropyBudget, circuitBreakerTripped, violations }>`
+  - `dispatchAutonomousSubtask({ prompt, systemPrompt = null, isolationMode = null, roleId = null, tier = null, preferredVendor = null, targetOverride = null, targetPaths = [], actorVendor = null, adoptWorktreeChanges = false, keepWorktree = false }) -> Promise<{ ok, isolationMode, target, vendor, outputText, parsedOutput, evidenceId, pollutedVendors, worktreeOutcome? }>`
   - `auditPostUnlockArtifacts({ mode = "revoke" } = {}) -> { tampered, affectedLockIds, redFlags }`
   - `checkCompletionGateReadiness({ auditMode = "revoke" } = {}) -> { ready, missingLockIds, revokedLockIds, redFlags }`
 
 #### `mcp-server.mjs` (`agent-flow-mcp` v2.0.0)
 - Exports: `MCP_PROTOCOL_VERSION`, `SERVER_INFO`, `TOOL_DEFINITIONS`, `AgentFlowMcpServer`, `startStdioServer`
 - Stdio JSON-RPC 2.0 protocol: stdout emits **strictly** newline-delimited JSON-RPC 2.0 frames.
-- **9 Locked MCP Tools**:
+- **10 Locked MCP Tools**:
   1. `flow_anchor_compile` (`intent`, `constraints?`, `forbiddenZones?`, `vendorConstraints?`, `exitCriteria?`, `draft?`, `revisions?`, `workspaceDir?`)
-  2. `flow_anchor_seal` (`runId?`, `contract`, `hostVendor?`, `workspaceDir?`, `stateDir?`)
-  3. `flow_membrane_status` (`runId`, `auditArtifacts?`, `workspaceDir?`, `stateDir?`)
-  4. `flow_tool_invoke` (`runId`, `lockId`, `toolName`, `args?`, `targetPaths?`, `actorRole?`, `actorVendor?`, `receiptId?`, `workspaceDir?`, `stateDir?`)
-  5. `flow_dispatch_subtask` (`runId`, `prompt`, `systemPrompt?`, `isolationMode?`, `roleId?`, `tier?`, `targetOverride?`, `targetPaths?`, `workspaceDir?`, `stateDir?`)
-  6. `flow_verify_gate` (`runId`, `scope?`, `hostClaim?`, `requiredLockIds?`, `autoRebrain?`, `workspaceDir?`, `stateDir?`)
-  7. `flow_escalate_conflict` (`runId`, `claimType`, `proposition`, `userConstraintRef?`, `claimedDeadlock?`, `evidenceSummary?`, `workspaceDir?`, `stateDir?`)
-  8. `flow_inject_ruling` (`runId`, `rulingId`, `action?`, `selectedOptionId?`, `masterDirective?`, `waivedLockIds?`, `addedLocks?`, `updatedForbiddenZones?`, `updatedVendorConstraints?`, `overrideAllowCleanSelfCheck?`, `workspaceDir?`, `stateDir?`)
-  9. `flow_audit_ledger` (`runId`, `mode?` (`"spine"|"integrity"|"drawers"|"critic"`), `evidenceIds?`, `fromSeq?`, `toSeq?`, `types?`, `workspaceDir?`, `stateDir?`)
+  2. `flow_anchor_seal` (`runId?`, `contract`, `hostVendor?`, `externalWriteVendors?`, `workspaceDir?`, `stateDir?`)
+  3. `flow_blueprint` (`action` (`"save"|"list"|"get"|"launch"|"delete"`), `ref?`, `blueprintId?`, `name?`, `aliases?`, `intent?`, `constraints?`, `forbiddenZones?`, `contract?`, `toolScripts?`, `executionTopology?`, `runId?`, `hostVendor?`, `externalWriteVendors?`, `workspaceDir?`, `stateDir?`)
+  4. `flow_membrane_status` (`runId`, `auditArtifacts?`, `externalWriteVendors?`, `workspaceDir?`, `stateDir?`)
+  5. `flow_tool_invoke` (`runId`, `lockId`, `toolName?`, `args?`, `targetPaths?`, `actorRole?`, `actorVendor?`, `receiptId?`, `externalWriteVendors?`, `workspaceDir?`, `stateDir?`)
+  6. `flow_dispatch_subtask` (`runId`, `prompt`, `systemPrompt?`, `isolationMode?` (`"read-only"|"isolated-worktree"|"shared-write"`), `roleId?`, `tier?`, `preferredVendor?`, `targetOverride?`, `targetPaths?`, `adoptWorktreeChanges?`, `keepWorktree?`, `workspaceDir?`, `stateDir?`)
+  7. `flow_verify_gate` (`runId`, `scope?`, `hostClaim?`, `requiredLockIds?`, `autoRebrain?`, `rebrainStrategy?`, `triggerParallelRace?`, `raceProblemBrief?`, `raceCheckCommand?`, `allowPeerCrossReview?`, `externalWriteVendors?`, `workspaceDir?`, `stateDir?`)
+  8. `flow_escalate_conflict` (`runId`, `claimType`, `proposition`, `userConstraintRef?`, `claimedDeadlock?`, `evidenceSummary?`, `workspaceDir?`, `stateDir?`)
+  9. `flow_inject_ruling` (`runId`, `rulingId`, `action?`, `selectedOptionId?`, `masterDirective?`, `waivedLockIds?`, `addedLocks?`, `updatedForbiddenZones?`, `updatedVendorConstraints?`, `overrideAllowCleanSelfCheck?`, `workspaceDir?`, `stateDir?`)
+  10. `flow_audit_ledger` (`runId`, `mode?` (`"spine"|"integrity"|"drawers"|"critic"`), `evidenceIds?`, `fromSeq?`, `toSeq?`, `types?`, `workspaceDir?`, `stateDir?`)
 
 #### `cli.mjs` (`agent-flow` CLI)
 - Exports: `parseCliArgs`, `runCli`, `isDirectEntrypoint`
-- Subcommands: `help`, `doctor`, `anchor-compile`, `anchor-seal`, `status`, `invoke`, `dispatch`, `verify`, `escalate`, `ruling`, `audit`.
+- Subcommands: `help`, `doctor`, `blueprint`, `anchor-compile`, `anchor-seal`, `status`, `invoke`, `dispatch`, `verify`, `escalate`, `ruling`, `audit`.
 
 ---
 
@@ -323,6 +340,11 @@ Wave 2 workers run in parallel (`workspace:"share"`) and MUST ONLY edit files in
 | `ROUTINE_FAILURE_STAY_INTERNAL` | `governance` | Escalation rejected at Funnel Stage 1 (routine tool/compile/subpath failure) |
 | `FALSE_CONFLICT_REFUTED` | `governance` | Escalation rejected at Funnel Stage 2 by heterogeneous read-only refutation probe + entropy penalty |
 | `ZERO_CODE_CONTRACT_VIOLATION` | `governance` | Master-facing Ruling Card or Critic Report contained raw code fences or stack traces |
+| `PERSONA_ROLEPLAY_FORBIDDEN` | `membrane/blueprint-registry` | Blueprint attempted to embed theatrical subagent role-play personas instead of objective locks & topology |
+| `TOOL_SCRIPT_MISSING` | `membrane` | Bound workspace verification script does not exist |
+| `TOOL_SCRIPT_TAMPERED` | `membrane` | Bound workspace verification script SHA-256 fingerprint differs from sealed blueprint pin |
+| `CHILD_WORKSPACE_UNMERGED` | `membrane` / `scheduler` | Child/sibling harness worktree attempted to unlock a canonical lock or request blind verification before merging to canonical workspace |
+| `BLUEPRINT_NOT_FOUND` | `membrane/blueprint-registry` | Requested blueprint number, ID, or name does not exist in external Blueprint Registry |
 | `NOT_IMPLEMENTED_WAVE2` | Wave 1 stubs | Placeholder error thrown by Wave 1 skeleton stubs until replaced in Wave 2 |
 
 ---

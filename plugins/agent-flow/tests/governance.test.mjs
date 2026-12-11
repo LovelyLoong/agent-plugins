@@ -1180,6 +1180,7 @@ test("10. v2 SKILL.md and README.md contain zero legacy v1 IDs/tools and documen
   const v2Tools = [
     "flow_anchor_compile",
     "flow_anchor_seal",
+    "flow_blueprint",
     "flow_membrane_status",
     "flow_tool_invoke",
     "flow_dispatch_subtask",
